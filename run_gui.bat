@@ -7,16 +7,10 @@ cd /d "%~dp0"
 set "VENV_PY=.venv\Scripts\python.exe"
 
 if not exist "%VENV_PY%" (
-    echo [INFO] .venv not found. Creating virtual environment...
-    where py >nul 2>nul
-    if %ERRORLEVEL% EQU 0 (
-        py -m venv .venv
-    ) else (
-        python -m venv .venv
-    )
-
+    echo [INFO] .venv not found. Running setup.bat...
+    call "%~dp0setup.bat"
     if errorlevel 1 (
-        echo [ERROR] Failed to create .venv. Install Python 3 and try again.
+        echo [ERROR] Setup failed.
         exit /b 1
     )
 )
@@ -25,21 +19,16 @@ REM Optional one-shot dependency install/update.
 REM Usage: run_gui.bat --setup
 if /I "%~1"=="--setup" (
     shift
-    echo [INFO] Upgrading pip...
-    "%VENV_PY%" -m pip install --upgrade pip
+    call "%~dp0setup.bat"
     if errorlevel 1 (
-        echo [ERROR] pip upgrade failed.
+        echo [ERROR] Setup failed.
         exit /b 1
     )
+)
 
-    if exist "requirements.txt" (
-        echo [INFO] Installing dependencies from requirements.txt...
-        "%VENV_PY%" -m pip install -r requirements.txt
-        if errorlevel 1 (
-            echo [ERROR] Dependency installation failed.
-            exit /b 1
-        )
-    )
+if not exist "reactor_plotter.py" (
+    echo [ERROR] gui.py was not found.
+    exit /b 1
 )
 
 REM Useful runtime defaults.
