@@ -17,18 +17,42 @@ The Recipe Editor keeps changes in memory and exports a separate controller
 JSON; it does not overwrite the source CSV or workbook. Timing is a provisional
 serial estimate, with wait time included separately in the predicted end time.
 Header corrections list affected files and require confirmation and backups.
-Ordinary analysis also warns before overwriting existing condensed files or
-outputs, but does not make header-correction backups.
 
 The interface uses solid, compact action buttons and color-coded sections:
 blue for input/plot controls, green for temperature/valve data, purple for
-recipe actions, and amber for file-ownership warnings. Numeric fields stay
-compact while file paths remain expandable. On the Analyze page, the
-Processing panel sits in the right column below Analysis and Plot Options;
-its Run All action has checkboxes to attach temperature and iSE data. The
-log spans the full page width below both columns and stays in view while
-the columns scroll. Processing behavior and confirmation safeguards are
-unchanged.
+recipe actions, and amber for file-ownership warnings.
+
+## Analyze a run
+
+The Analyze page is read top to bottom:
+
+1. **Open** a raw data file, condensed file, analysis package folder, or
+   package zip.
+2. **Optional data:** choose temperature logs and/or an iSE thickness CSV.
+   Both may be left empty.
+3. **Options:** plot and analysis settings (collapsed by default).
+4. **Process.** The button says what it will do, for example
+   *Add iSE and update* or *Up to date*.
+5. **Results:** open the folder, preview cycles, or export a zip.
+
+The results form an **analysis package**, by default `<run>_analysis` beside
+the data file:
+
+```
+<run>_analysis\
+  manifest.json   settings, provenance, checksums
+  data\           condensed data used to redraw everything
+  inputs\         iSE CSV
+  results\        cycle PNGs, CSVs, animation
+  cold\           compressed raw data and temperature logs
+```
+
+Reopen the folder (or its `manifest.json`) to view it, change options, or add
+temperature or iSE data later; only the affected results are regenerated. The
+original files are never modified. Raw data and logs in `cold\` are read only
+when rebuilding or changing temperature settings. If you clear *Save raw data
+and temperature logs inside the package*, those changes need the original
+files again. **Export Zip** offers *Results only* or *Complete*.
 
 ## Run tests
 

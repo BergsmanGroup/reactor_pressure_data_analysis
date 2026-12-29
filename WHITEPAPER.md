@@ -36,6 +36,8 @@ reactor_plotter.py            Entry point; starts reactor_ui.app.main()
 │     ├── dialogs/adapters   Guarded header correction
 │     └── models/widgets     Recipe editing and proportional timeline
 └── Backend modules
+      ├── analysis_workflow.py  Plans and applies package updates
+      ├── analysis_package.py   Package format, checksums, zip export/import
       ├── pipeline.py        Staged processing orchestration
       ├── data_parser.py     NDJSON streaming and condensing
       ├── sequence_utils.py  Valve sequence → phase-bin timeline
@@ -46,15 +48,7 @@ reactor_plotter.py            Entry point; starts reactor_ui.app.main()
 
 ### Analyze and Plots
 
-Loads a raw (or previously condensed) NDJSON data file, parses its embedded valve-sequence header, and runs a staged pipeline (see [Section 4](#4-processing-pipeline--reactor-plots)):
-1. Condense the raw file into a small working file.
-2. Compute and label phase sequences.
-3. Optionally attach temperature data.
-4. Optionally align iSE thickness readings with the labeled cycles.
-5. Preview any single cycle interactively.
-6. Generate every cycle PNG, the exposure CSV, the iSE thickness CSV, and an animated GIF.
-
-A single "Run All" button chains steps 1, 2, optional steps 3 and 4, and 6 for one-click processing; each step also has its own button for incremental, re-runnable work.
+Loads a raw or condensed NDJSON data file, or a saved analysis package, and produces or updates a package (see [Section 4](#4-processing-pipeline--reactor-plots)). The page is a stepped form: Open, Optional data (temperature logs, iSE), Options, Process, Results. One Process button runs whatever is needed; stages that are not affected by a change are skipped. Temperature and iSE are optional and can be added to a package later. Any single cycle can be previewed on the Plots page.
 
 ### Recipe Editor
 
@@ -181,11 +175,18 @@ Stateful, GUI-independent orchestration for the staged processing workflow. The 
 - **`label_phases(log_cb)`** — Stage 2. Computes phase bins/names from the header valve sequence (fast, in-memory) and, when a condensed JSON artifact is being kept, bakes per-row phase labels into the working file.
 - **`attach_temperature(progress_cb, log_cb) → stats | None`** — Stage 3 (optional). Bakes temperature and service-config metadata into the working file for plot summaries, exposure exports, and cycle summaries.
 - **`attach_ise(progress_cb, log_cb) → dict`** — Stage 4 (optional). Reads thickness values and aligns them with cycles using the configured iSE valve and first cycle.
-- **`preview_cycle(cycle, progress_cb, log_cb) → Figure`** — Stage 5. Renders one cycle, always recomputing the phase structure from the live shift/valve-name options so tweaking those never requires re-running Condense.
+- **`load_working(path, ...)`** — Uses existing condensed data (such as a package's) as the working file without rewriting it.
+- **`preview_cycle(cycle, progress_cb, log_cb) → Figure`** — Stage 5. Renders one cycle, always recomputing the phase structure from the live shift/valve-name options so tweaking those never requires re-running Condense. With loaded data it uses the same run-wide baseline and axis limits as the saved plots.
 - **`generate_outputs(progress_cb, log_cb) → dict`** — Stage 6. Batch-renders every cycle PNG, the exposure CSV, the iSE thickness CSV, and the animation GIF.
-- **`run_all(progress_cb, log_cb) → dict`** — Convenience method chaining condense → label phases → optional temperature and iSE attachment → generate outputs, backing the GUI's "Run All" button.
+- **`run_all(progress_cb, log_cb) → dict`** — Convenience method for scripts, chaining condense → label phases → optional temperature and iSE attachment → generate outputs.
 
 Aligned iSE values can appear in plot and cycle summaries. `generate_outputs()` can also export the thickness values as a separate CSV.
+
+### 3.2.1 `analysis_workflow.py` and `analysis_package.py`
+
+`run_analysis(AnalysisRequest)` creates or updates a package. `plan_update(package, request)` reports which results are out of date, which were edited by hand, and whether a needed input is unavailable. Work is staged in a temporary folder and `manifest.json` is written last, so a failed run does not leave a partial new package. Hand-edited results are only overwritten after confirmation.
+
+A package folder holds `manifest.json` (options, inputs, per-result checksums and fingerprints, history), `data\` (condensed data), `inputs\` (iSE CSV), `results\`, and `cold\` (compressed raw data, header text and temperature logs). Stored paths are relative, so the folder can be moved. `export_zip` writes a results-only or complete zip; `import_zip` rejects unsafe paths.
 
 ---
 
@@ -261,7 +262,7 @@ Writes the thickness values to a single-column CSV, inserting `blank_rows` empty
 
 ### 3.6 Qt header editor and safety adapter
 
-The Analyze page opens a modal Qt header editor for metadata, valve names, and sequence rows. A separate change-plan dialog lists the affected files, possible renames, and backup paths and requires explicit confirmation. Existing files are backed up before mutation and writes are staged. If an operation partially fails, the report identifies completed changes and backup paths for **manual** recovery; automatic rollback is not promised.
+The Analyze page opens a modal Qt header editor for metadata, valve names, and sequence rows. For an open package, edits change only the packaged data and regenerate the affected results. For a run that is not yet packaged, a separate change-plan dialog lists the affected files, possible renames, and backup paths and requires explicit confirmation. Existing files are backed up before mutation and writes are staged. If an operation partially fails, the report identifies completed changes and backup paths for **manual** recovery; automatic rollback is not promised.
 
 ---
 
@@ -316,7 +317,10 @@ Each pipeline stage is dispatched to a `QThread` worker, which reports progress,
 ## 4. Processing Pipeline — Reactor Plots
 
 ```
-User selects NDJSON file, clicks "Load Header"
+User opens an NDJSON file or a package, then clicks "Process" / "Update results"
+        │
+        │   analysis_workflow.run_analysis() drives the stages below on a
+        │   staged copy and writes results into <run>_analysis\results\
         │
         ▼
 data_parser.read_header()
@@ -330,7 +334,7 @@ sequence_utils.convert_sequence()
         │     → backups and staged in-place correction
         │
         ▼
-Analyze builds a pipeline.ReactorPipeline(raw_path, out_dir, seq_dict, options)
+The workflow builds a pipeline.ReactorPipeline(raw_path, out_dir, seq_dict, options)
         │
         ▼
 Stage 1  pipeline.condense()
@@ -466,7 +470,7 @@ This guarantees that adding, removing, or reordering sequences never changes the
 
 ## 7. Output Files
 
-All outputs are written to the same directory as the loaded input file unless the user specifies otherwise.
+Analysis outputs are written to the `results\` folder of the run's analysis package (`<run>_analysis` beside the data file unless the user chooses another location). The condensed file is stored in the package's `data\` folder.
 
 | File | Format | Description |
 |------|--------|-------------|
@@ -517,7 +521,7 @@ Uses `.venv` and starts the Qt application. Run `run_gui.bat --setup` to install
 
 **Settings** are saved to the ignored local `config_local.json` when processing or saving Settings and restored on next launch. `setup.bat` copies the tracked `config_default.json` only if the local file is missing. Each processing run appends valve and run information to the ignored local `valve_name_log.jsonl`.
 
-The recipe source sheet is never overwritten by export. Header correction is an explicitly confirmed, backed-up operation; ordinary analysis separately warns before overwriting an existing condensed input or generated outputs and does not create header-correction backups. See the [README](README.md) for the test command.
+The recipe source sheet is never overwritten by export. Header correction of source files is an explicitly confirmed, backed-up operation. Analysis never modifies source files, and asks before overwriting a result that was edited by hand. See the [README](README.md) for the test command.
 
 ---
 

@@ -1,6 +1,14 @@
 # Analysis Package: Implementation Plan
 
-Status: **proposal, awaiting owner review** · Date: 2026-12-29 · Base: commit `95b40fc` ("pre analysis upgrade")
+Status: **implemented** with the §9 defaults · Date: 2026-12-29 · Base: commit `95b40fc` ("pre analysis upgrade")
+
+Differences from this proposal:
+
+- The iSE reading count against the expected count is shown after processing, not before.
+- Temperature coverage of the run is not shown before processing; logs that do not overlap the run
+  are reported and ignored during processing.
+- Not yet verified on a real run (step 5 of §8), and the `DID000141` golden test is still missing
+  its fixture.
 
 ## 1. Goal
 
