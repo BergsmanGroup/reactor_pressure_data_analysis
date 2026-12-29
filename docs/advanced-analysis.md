@@ -1,6 +1,40 @@
-# Advanced Analysis Tab — Implementation Proposal
+# Advanced Analysis Tab — Design and As-Built Notes
 
-Branch: `Analysis_Upgrade` · Status: **proposal, awaiting owner review** · Date: 2026-12-29
+Branch: `Analysis_Upgrade` · Status: **implemented** (approved proposal, updated as built) · Date: 2026-12-29
+
+## 0. As-built summary
+
+The design below was implemented as proposed, with these differences:
+
+- **Module layout.** Core analysis, variable suggestion, series fits and sidecar persistence all live
+  in `advanced_analysis.py`, with `analyze(run, settings)` as the entry point. `run` is the dictionary
+  returned by `ReactorPipeline.compute_cycle_metrics`. Figures are in `advanced_plots.py` (13 figures,
+  `build_figure(result, annotations, key, series, metric)`), and exports are in `advanced_export.py`
+  (`export_advanced`). Function names in §6.3 are indicative only.
+- **Threading.** *Compute Metrics* runs `compute_cycle_metrics` on the Analyze page's worker thread,
+  through the new `AnalyzePage.run_operation`. `analyze()`, annotation edits, fits and figures are fast,
+  so they run on the GUI thread. Changing a setting re-analyses immediately and keeps the user's
+  sequence entries. *Export* runs on the worker.
+- **Shared pipeline helper.** `ReactorPipeline._compute_exposure_rows` is shared by `generate_outputs`
+  and `compute_cycle_metrics`, and the golden DID000141 test is unchanged. `compute_cycle_metrics`
+  writes no PNG or GIF files.
+- **Preconditions.** *Compute Metrics* requires a completed Condense whose wait time, limits and
+  condensed-output settings still match the Analyze page. It uses the current Analyze-page valve names,
+  iSE file, iSE valve, iSE first cycle and temperature options. A new Condense or Run All clears the
+  result.
+- **Sidecar.** `<stem>_advanced_analysis.json` is saved automatically, 0.8 s after any edit or setting
+  change, and also on Export. It is restored on the next *Compute Metrics* for the same output
+  directory. If the header recipe has changed, the saved entries are ignored and a note appears under
+  Quality Checks.
+- **Figures.** Lines break between sequences, excluded points are drawn hollow, and sequences are
+  shaded and labelled. Fit curves and parameters are drawn for every series that has a fit model.
+  The leak-rate figures use the *Metric* box to switch between leak rate and excess leak rate.
+- **Help.** The Help page links to this document as *Advanced Analysis Guide*.
+
+Known pipeline behaviour inherited by the analysis: `plot_utils.build_segments` appends the first point
+of the next phase to each segment. With sparse sampling this biases the `_LR` hold regression slopes
+low (in the synthetic test fixture, 4.12 instead of 6 mTorr/min). This was left unchanged because the
+golden outputs depend on it.
 
 ## 1. Goal
 

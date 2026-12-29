@@ -30,6 +30,31 @@ log spans the full page width below both columns and stays in view while
 the columns scroll. Processing behavior and confirmation safeguards are
 unchanged.
 
+## Advanced Analysis
+
+The **Advanced Analysis** page turns a condensed run and its iSE thickness file
+into per-cycle and per-sequence growth, exposure and leak-rate metrics. It
+takes the recipe from the raw-data JSON header only.
+
+1. On **Analyze**, load the raw data. Set the valve names, the iSE file, the
+   iSE valve and first cycle, and the temperature options as usual. Then run
+   **Condense**.
+2. On **Advanced Analysis**, choose **Compute Metrics**. No plots are rendered
+   at this step.
+3. Review the **Sequence Table**. Include, Series, Variable, Value, Unit and
+   Fit are suggested from the header recipe, and you can edit them. Value is
+   the independent variable used for the per-sequence figures and the
+   saturation, exponential-decay or linear fits.
+4. Choose **Export**. It writes the cycle, sequence, fit and quality CSV files,
+   an `_advanced_analysis.xlsx` workbook, and PNG files in
+   `advanced_figures/`. Your sequence entries are saved in
+   `<stem>_advanced_analysis.json` and restored the next time you compute.
+
+Growth per cycle (GPC) is the regression slope of thickness against cycle
+within each sequence. The first N half-cycles of each sequence (default 1) are
+left out, because they span the previous sequence's conditions. See
+[docs/advanced-analysis.md](docs/advanced-analysis.md) for the definitions.
+
 ## Run tests
 
 In PowerShell, use the existing virtual environment:

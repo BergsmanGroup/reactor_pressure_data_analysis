@@ -76,6 +76,7 @@ class HelpPage(QWidget):
         for label, path in (
             ("Technical Whitepaper", self.root / "WHITEPAPER.md"),
             ("Processing Workflow Review", self.root / "PROCESSING_WORKFLOW_REVIEW.md"),
+            ("Advanced Analysis Guide", self.root / "docs" / "advanced-analysis.md"),
             ("Documentation Folder", self.root / "docs"),
         ):
             button = QPushButton(label, docs)
