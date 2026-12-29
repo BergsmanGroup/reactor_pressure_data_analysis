@@ -11,8 +11,9 @@ Supports two on-disk formats:
     ``{"type":"step"}`` records that appear before each pressure burst.
 
   CONDENSED
-    One ``{"type":"data"}`` record per pressure measurement, with the
-    ``CurrentStep`` from the immediately preceding step folded in.
+    One flat ``{"type":"data"}`` record per pressure measurement, with the
+    ``CurrentStep`` from the immediately preceding step folded in, plus one
+    ``{"type":"temperature"}`` record per temperature sample.
     Created by ``condense_log()``.  Smaller and faster to re-parse.
 
 Public API
@@ -57,6 +58,15 @@ def _parse_payload(raw_payload):
             except json.JSONDecodeError:
                 pass
     return raw_payload if isinstance(raw_payload, dict) else {}
+
+
+def _row_payload(obj: dict) -> dict:
+    """Fields of a row: nested under ``payload``, or the row itself (condensed)."""
+    return _parse_payload(obj["payload"]) if "payload" in obj else obj
+
+
+def _dump_row(row: dict) -> str:
+    return json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
 def _parse_log_timestamp(value):
@@ -440,7 +450,7 @@ def stream_pressure(
                 # Accept raw 'pressure' rows and condensed 'data' rows.
                 if rtype not in ("pressure", "data"):
                     continue
-                pl    = _parse_payload(obj.get("payload", {}))
+                pl    = _row_payload(obj)
                 t_s   = float(pl["TimeElapsed"]) / 1000.0
                 cycle = int(pl["CurrentCycle"])
                 if t_s < wait_time:
@@ -484,7 +494,8 @@ def is_condensed_file(path: str | Path) -> bool:
 
     Detection uses two independent signals:
     * The stem ends with ``_condensed``.
-    * The first non-header NDJSON line has ``type == "data"``.
+    * The first non-header NDJSON line has ``type == "data"`` or
+      ``"temperature"``.
     Either is sufficient.
     """
     p = Path(path)
@@ -499,7 +510,7 @@ def is_condensed_file(path: str | Path) -> bool:
                 obj = json.loads(line)
                 if obj.get("type") == "header":
                     continue
-                return obj.get("type") == "data"
+                return obj.get("type") in ("data", "temperature")
     except Exception:
         pass
     return False
@@ -520,9 +531,12 @@ def condense_log(
     Convert a raw NDJSON log into the condensed format.
 
     Each ``pressure`` record is merged with the ``CurrentStep`` value from
-    the most recent preceding ``step`` record to produce a single ``data``
-    record.  The header and footer lines are copied unchanged.  All other
-    record types (pure ``step`` rows, etc.) are omitted.
+    the most recent preceding ``step`` record to produce a single flat
+    ``data`` record (no per-row GUID).  Temperature is written as separate
+    ``temperature`` records: one each time a new temperature sample applies,
+    and one at the start of each cycle.  The header and footer lines are
+    copied unchanged.  All other record types (pure ``step`` rows, etc.) are
+    omitted.  Older condensed files (nested ``payload``) are converted.
 
     Parameters
     ----------
@@ -534,13 +548,13 @@ def condense_log(
         Optional callback used to replace ``CurrentStep`` with an exact phase
         label (for example, ``seq2_TDIC_Dose``).
     temperature_samples : list or None
-        Timestamped temperature samples used to add ``TemperatureZones`` to
-        each condensed data payload.
+        Timestamped temperature samples used to write ``temperature`` records;
+        downsample them first to set the recording interval.
     temperature_zones_to_keep : iterable or None
         Optional zone identifiers to retain in ``TemperatureZones``.
     service_config_samples : list or None
-        Timestamped service configuration metadata used to populate each
-        condensed data row's ``meta`` field.
+        Timestamped service configuration metadata stored in the ``meta``
+        field of ``temperature`` records when it changes.
     return_stats : bool
         When True, return a dict with row and file-size statistics.
 
@@ -598,6 +612,8 @@ def condense_log(
     temperature_rows_attached = 0
     temperature_rows_unmatched = 0
     temperature_rows_missing_timestamp = 0
+    last_temperature_key = None
+    last_meta = None
 
     try:
         with input_path.open(encoding="utf-8") as fh_in, \
@@ -625,10 +641,15 @@ def condense_log(
                         last_step_payload = _parse_payload(obj.get("payload", {}))
                         continue
 
+                    if rtype == "temperature":
+                        if not replace_temperature:
+                            fh_out.write(line if line.endswith("\n") else line + "\n")
+                        continue
+
                     # Merge step context into each pressure record.
                     if rtype in ("pressure", "data"):
                         pressure_rows += 1
-                        pl = _parse_payload(obj.get("payload", {}))
+                        pl = _row_payload(obj)
                         try:
                             cycle = int(pl.get("CurrentCycle", ""))
                         except (TypeError, ValueError):
@@ -653,17 +674,20 @@ def condense_log(
                             current_step = raw_step
 
                         # When re-processing an already-condensed "data" row (a later
-                        # pipeline pass), start from its existing fields so values
-                        # baked in by an earlier pass (e.g. TemperatureZones) survive
-                        # a pass that doesn't recompute them.
+                        # pipeline pass), start from its existing fields. Older files
+                        # carry temperature and a GUID on every row.
                         merged = dict(pl) if rtype == "data" else {}
+                        for key in ("type", "meta", "GUID"):
+                            merged.pop(key, None)
+                        zones = merged.pop("TemperatureZones", None)
+                        meta = obj.get("meta") if rtype == "data" else None
                         if replace_temperature:
-                            merged.pop("TemperatureZones", None)
+                            zones = meta = None
                         merged["TimeElapsed"]  = pl.get("TimeElapsed", "")
                         merged["CurrentCycle"] = pl.get("CurrentCycle", "")
                         merged["CurrentStep"]  = current_step
                         merged["Pressure"]     = pl.get("Pressure", "")
-                        merged["GUID"]         = pl.get("GUID", "")
+                        sample = None
                         if temperature_samples:
                             try:
                                 absolute_timestamp = (
@@ -675,6 +699,7 @@ def condense_log(
                                     max_delta=temperature_tolerance,
                                 )
                                 if temperatures:
+                                    matched = temperatures
                                     if selected_zones is not None:
                                         temperatures = {
                                             zone: values
@@ -682,7 +707,7 @@ def condense_log(
                                             if zone in selected_zones
                                         }
                                     if temperatures:
-                                        merged["TemperatureZones"] = temperatures
+                                        zones, sample = temperatures, matched
                                         temperature_rows_attached += 1
                                     else:
                                         temperature_rows_unmatched += 1
@@ -693,9 +718,6 @@ def condense_log(
                             except (TypeError, ValueError):
                                 temperature_rows_unmatched += 1
 
-                        previous_meta = obj.get("meta", "") if rtype == "data" else ""
-                        if replace_temperature:
-                            previous_meta = ""
                         if service_config_samples:
                             try:
                                 absolute_timestamp = (
@@ -706,24 +728,33 @@ def condense_log(
                                     service_config_samples, service_config_times, absolute_timestamp
                                 )
                                 if config_metadata is not None:
-                                    data_row_meta = {
-                                        "temperature": config_metadata
-                                    }
-                                else:
-                                    data_row_meta = previous_meta
+                                    meta = {"temperature": config_metadata}
                             except (TypeError, ValueError):
-                                data_row_meta = previous_meta
-                        else:
-                            data_row_meta = previous_meta
-                        data_row = {
-                            "type": "data",
-                            "meta": data_row_meta,
-                            "payload": json.dumps(merged, ensure_ascii=False,
-                                                  separators=(",", ":")),
-                        }
-                        fh_out.write(json.dumps(data_row,
-                                                ensure_ascii=False,
-                                                separators=(",", ":")) + "\n")
+                                pass
+
+                        if zones or meta:
+                            # A new sample, or (older files) changed values.
+                            source_key = (
+                                id(sample) if sample is not None
+                                else json.dumps(zones, sort_keys=True)
+                            )
+                            temperature_key = (merged["CurrentCycle"], source_key)
+                            meta_changed = bool(meta) and meta != last_meta
+                            if temperature_key != last_temperature_key or meta_changed:
+                                temperature_row = {
+                                    "type": "temperature",
+                                    "TimeElapsed": merged["TimeElapsed"],
+                                    "CurrentCycle": merged["CurrentCycle"],
+                                }
+                                if zones:
+                                    temperature_row["TemperatureZones"] = zones
+                                if meta_changed:
+                                    temperature_row["meta"] = meta
+                                    last_meta = meta
+                                fh_out.write(_dump_row(temperature_row))
+                                last_temperature_key = temperature_key
+
+                        fh_out.write(_dump_row({"type": "data", **merged}))
                         rows_written += 1
 
                 except Exception:
@@ -788,9 +819,9 @@ def collect_temperature_by_cycle(
 ) -> dict[int, dict[str, dict[str, list]]]:
     """
     Stream a condensed NDJSON file once and collect per-cycle, per-zone
-    temperature samples already baked into each ``data`` row's
-    ``TemperatureZones`` field (written by an earlier ``attach_temperature``
-    pass). Returns ``{cycle: {zone: {"temps": [...], "setpoint": last_value}}}``.
+    temperature samples from its ``temperature`` rows (written by an earlier
+    ``attach_temperature`` pass; older files store them on ``data`` rows).
+    Returns ``{cycle: {zone: {"temps": [...], "setpoint": last_value}}}``.
 
     Returns an empty dict (cheaply) if no row carries ``TemperatureZones``.
     """
@@ -799,17 +830,15 @@ def collect_temperature_by_cycle(
 
     with Path(path).open(encoding="utf-8") as fh:
         for line in fh:
-            # Cheap pre-filter before the full JSON parse below. Works
-            # regardless of whether "payload" is stored as a nested object or
-            # (as condense_log writes it) a JSON-encoded string with escaped
-            # quotes, since we deliberately don't anchor on the quote style.
+            # Cheap pre-filter before the full JSON parse below. It also
+            # matches older rows, where "payload" is an escaped JSON string.
             if "TemperatureZones" not in line:
                 continue
             try:
                 obj = json.loads(line)
-                if obj.get("type") != "data":
+                if obj.get("type") not in ("temperature", "data"):
                     continue
-                pl = _parse_payload(obj.get("payload", {}))
+                pl = _row_payload(obj)
                 zones = pl.get("TemperatureZones")
                 if not isinstance(zones, dict) or not zones:
                     continue

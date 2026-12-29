@@ -160,6 +160,15 @@ Calls `progress_cb(fraction)` every ~4 MB to drive the GUI progress bar.
 **`condense_log(input_path, output_path, phase_lookup, temperature_samples, service_config_samples)`**  
 Converts raw NDJSON into the condensed format, merging each `step` record's context into the following `pressure` record(s). All arguments beyond `input_path`/`output_path` are optional and independent, and the function is safe to call repeatedly on its own output (e.g. condense, then a later pass to bake in phase labels, then a later pass to bake in temperature data) — fields written by an earlier pass that aren't recomputed by a later pass are carried forward rather than dropped. `pipeline.py` relies on this re-entrant behavior to implement its staged workflow.
 
+Condensed rows are flat objects with no per-row GUID (it stays in the header). Temperature is stored in its own rows, one each time a new temperature sample applies (every 15 s with the default sample interval, every telemetry sample if the interval is blank) and one at the start of each cycle; `meta` holds the connection details and zone names when they change.
+
+```json
+{"type":"temperature","TimeElapsed":"15000","CurrentCycle":"1","TemperatureZones":{"1":{"TemperatureC":35.0,"SetPointC":35.0}}}
+{"type":"data","TimeElapsed":"15000","CurrentCycle":"1","CurrentStep":"seq1_TDIC_Dose","Pressure":"1265.960720"}
+```
+
+Older condensed files (fields nested in a `payload` string, temperature on every row) are still read, and are converted when rewritten. Use **Rebuild all from raw data** to shrink an existing package.
+
 **`is_condensed_file(path) → bool`**  
 Peeks at the first non-empty line; returns `True` if it has `"type":"data"`.
 
