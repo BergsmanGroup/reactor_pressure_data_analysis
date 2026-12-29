@@ -30,6 +30,24 @@ The design below was implemented as proposed, with these differences:
   shaded and labelled. Fit curves and parameters are drawn for every series that has a fit model.
   The leak-rate figures use the *Metric* box to switch between leak rate and excess leak rate.
 - **Help.** The Help page links to this document as *Advanced Analysis Guide*.
+- **Load Saved Results (no Condense).** `saved_metrics.load_saved_cycle_metrics` rebuilds the
+  `compute_cycle_metrics` dictionary from an earlier session, so a long run never has to be
+  re-condensed. Select the `*_condensed.json` file on Analyze, set the output directory to the earlier
+  cycle-plots folder, then choose *Load Saved Results*. The file is only read, never rewritten.
+  - The recipe always comes from the header, combined with the current valve names and shift.
+  - Cycles, start times, exposures, mean pressures and leak rates come from the `cycle_summary`
+    rows that Generate Outputs / Run All appends when *Write condensed data JSON* is on. If those rows
+    have no exposure fields, the loader falls back to `<stem>_exposure.csv`. Without any
+    `cycle_summary` rows the loader stops and asks for Condense and Compute Metrics instead.
+  - Temperature is read from the summaries' mean, SD and set point. If they are missing, it comes
+    from the zone columns in `<stem>_exposure.csv`, then from `TemperatureZones` in the data rows.
+  - iSE readings come from the currently selected iSE file. If none is selected, they come from
+    `<stem>_thickness.csv` and both honour the current *iSE first cycle*. Otherwise the loader uses
+    the thickness already mapped into the summaries, with the first cycle used at that time.
+  - **Caveats.** Exposures and leak rates reflect the settings used when the outputs were generated
+    (valve names, shift, wait time, leak-rate phase reduction). A warning is logged if the saved
+    valve names do not match the current ones. The thickness CSV has no timestamps, so the
+    iSE-interval check is skipped.
 
 Known pipeline behaviour inherited by the analysis: `plot_utils.build_segments` appends the first point
 of the next phase to each segment. With sparse sampling this biases the `_LR` hold regression slopes
@@ -236,7 +254,7 @@ Follows the existing card/page-header styling and the compact-mode convention.
     first cycle, temperature on/off, output directory (with "change on Analyze" hint).
   - Exclude leading half-cycles (spin, default 1) · Exclude leading cycles from pressure statistics
     (spin, default 0) · Outlier threshold (MAD multiple, default 3.5).
-  - Buttons: **Compute Metrics**, **Export**, **Open Output Directory**.
+  - Buttons: **Compute Metrics**, **Load Saved Results** (see §0), **Export**, **Open Output Directory**.
 - **Card "Sequence Table"**: `QTableView` over a `SequenceSummaryModel`. Editable columns first, then
   read-only metrics; horizontal scroll. Buttons: **Auto-fill variables**, **Clear variables**,
   **Copy table** (TSV, pastes cleanly into Excel). Ctrl+C copies the selection.

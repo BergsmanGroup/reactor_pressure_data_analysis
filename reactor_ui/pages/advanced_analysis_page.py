@@ -34,9 +34,12 @@ from reactor_ui.models.cycle_metrics_model import CycleMetricsModel
 from reactor_ui.models.sequence_summary_model import FitDelegate, SequenceSummaryModel, tsv
 from reactor_ui.widgets.card import Card
 from reactor_ui.widgets.page_header import PageHeader
+from saved_metrics import load_saved_cycle_metrics
 
 if TYPE_CHECKING:
     from reactor_ui.pages.analyze_page import AnalyzePage
+
+_IDLE_HINT = "Run Condense on Analyze and choose Compute Metrics, or choose Load Saved Results."
 
 
 def _selection_tsv(view: QTableView) -> str:
@@ -116,14 +119,25 @@ class AdvancedAnalysisPage(QWidget):
         self.compute_button = QPushButton("Compute Metrics", buttons)
         self.compute_button.setObjectName("primaryButton")
         self.compute_button.clicked.connect(self.compute)
+        self.load_saved_button = QPushButton("Load Saved Results", buttons)
+        self.load_saved_button.setToolTip(
+            "Skip Condense: read the cycle summaries saved in a condensed file (Run All / Generate Outputs with "
+            "'Write condensed data JSON') plus the exposure/thickness CSVs in the Analyze output directory."
+        )
+        self.load_saved_button.clicked.connect(self.load_saved)
         self.export_button = QPushButton("Export", buttons)
         self.export_button.setProperty("actionTone", "success")
         self.export_button.clicked.connect(self.export)
         self.open_button = QPushButton("Open Output Directory", buttons)
         self.open_button.clicked.connect(self._open_directory)
-        self._button_rows = [(QGridLayout(buttons), (self.compute_button, self.export_button, self.open_button))]
+        self._button_rows = [
+            (
+                QGridLayout(buttons),
+                (self.compute_button, self.load_saved_button, self.export_button, self.open_button),
+            )
+        ]
         inputs.add_widget(buttons)
-        self.status = QLabel("Run Condense on Analyze, then choose Compute Metrics.", inputs)
+        self.status = QLabel(_IDLE_HINT, inputs)
         self.status.setObjectName("mutedText")
         self.status.setWordWrap(True)
         inputs.add_widget(self.status)
@@ -315,6 +329,27 @@ class AdvancedAnalysisPage(QWidget):
         self.status.setText("Computing metrics...")
         self.analyze.run_operation("Compute advanced metrics", operation, finished)
 
+    def load_saved(self) -> None:
+        prepared = self.analyze.prepare_saved_inputs()
+        if prepared is None:
+            self.status.setText("Could not load saved results; see the Analyze log for details.")
+            return
+        source, output_dir, options, recipe = prepared
+
+        def operation(progress, log):
+            return load_saved_cycle_metrics(source, output_dir, recipe, options, progress_cb=progress, log_cb=log)
+
+        def finished(metrics: object) -> None:
+            if not isinstance(metrics, dict):
+                raise TypeError("Saved results did not return a dictionary.")
+            self.metrics = metrics
+            self._output_dir = output_dir
+            self._analyze(restore=True)
+            self.analyze.log("Saved results loaded into Advanced Analysis.")
+
+        self.status.setText("Loading saved results...")
+        self.analyze.run_operation("Load saved advanced inputs", operation, finished)
+
     def _analyze(self, restore: bool) -> None:
         if self.metrics is None:
             return
@@ -422,7 +457,7 @@ class AdvancedAnalysisPage(QWidget):
         if self.result is None:
             self.figure.clear()
             ax = self.figure.add_subplot(111)
-            ax.text(0.5, 0.5, "Run Condense on Analyze, then choose Compute Metrics.", ha="center", va="center",
+            ax.text(0.5, 0.5, _IDLE_HINT, ha="center", va="center",
                     transform=ax.transAxes, color="0.4")
             ax.set_xticks([])
             ax.set_yticks([])
@@ -467,7 +502,12 @@ class AdvancedAnalysisPage(QWidget):
             ise = options.ise_file_path or "(none)"
             lines.append(f"iSE file: {ise} · valve {options.ise_valve} · first iSE cycle {options.ise_first_cycle:g}")
         lines.append(f"Output directory: {self.state.output_dir or '(not selected)'}")
-        lines.append("Change these on the Analyze page; Compute Metrics uses the current Analyze inputs.")
+        if self.metrics is not None and self.metrics.get("loaded_from_saved"):
+            lines.append("Metrics source: saved results (cycle summaries / output CSVs), not recomputed.")
+        lines.append(
+            "Change these on the Analyze page; Compute Metrics uses the current Analyze inputs, "
+            "Load Saved Results reuses an earlier session's condensed file and output directory."
+        )
         self.inputs_label.setText("\n".join(lines))
 
     def _update_controls(self) -> None:
@@ -476,6 +516,7 @@ class AdvancedAnalysisPage(QWidget):
         ready = self.state.source_path is not None and pipeline is not None and pipeline.stage != "none"
         has_result = self.result is not None
         self.compute_button.setEnabled(ready and not busy)
+        self.load_saved_button.setEnabled(self.state.source_path is not None and not busy)
         self.export_button.setEnabled(has_result and not busy)
         self.open_button.setEnabled(
             not busy and self.state.output_dir is not None and self.state.output_dir.is_dir()
@@ -548,7 +589,7 @@ class AdvancedAnalysisPage(QWidget):
             self.annotations = None
             self.notices = []
             self._show_result()
-            self.status.setText("Inputs changed; choose Compute Metrics again.")
+            self.status.setText("Inputs changed; choose Compute Metrics or Load Saved Results again.")
         else:
             self._refresh_inputs()
             self._update_controls()

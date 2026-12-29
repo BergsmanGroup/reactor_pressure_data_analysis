@@ -50,6 +50,17 @@ takes the recipe from the raw-data JSON header only.
    `advanced_figures/`. Your sequence entries are saved in
    `<stem>_advanced_analysis.json` and restored the next time you compute.
 
+To continue from an earlier session without re-condensing, open the
+`*_condensed.json` file on **Analyze**. Point the output directory at the
+earlier cycle-plots folder, which holds `<stem>_exposure.csv` and
+`<stem>_thickness.csv`. Then choose **Load Saved Results** on Advanced
+Analysis.
+
+This works when that session ran **Run All** or **Generate Outputs** with
+**Write condensed data JSON** on. Those steps store per-cycle exposure, leak
+rate, temperature and mapped thickness in the condensed file. Saved exposures
+reflect the settings used at the time.
+
 Growth per cycle (GPC) is the regression slope of thickness against cycle
 within each sequence. The first N half-cycles of each sequence (default 1) are
 left out, because they span the previous sequence's conditions. See

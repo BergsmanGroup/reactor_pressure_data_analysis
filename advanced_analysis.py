@@ -771,6 +771,10 @@ def _build_cycle_table(
             if temps:
                 row[f"{_zone_key(zone)}_TempMean"] = statistics.fmean(temps)
                 row[f"{_zone_key(zone)}_TempSD"] = statistics.pstdev(temps) if len(temps) > 1 else 0.0
+            elif isinstance(bucket, dict) and _finite([bucket.get("mean")]):
+                # Saved runs carry per-cycle mean/SD instead of the raw samples.
+                row[f"{_zone_key(zone)}_TempMean"] = float(bucket["mean"])
+                row[f"{_zone_key(zone)}_TempSD"] = float(bucket.get("sd") or 0.0)
 
         row["Excluded"] = ", ".join(column for (c, column) in sorted(excluded) if c == cycle)
         row["Flags"] = ", ".join(flags)

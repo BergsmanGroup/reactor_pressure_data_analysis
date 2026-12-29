@@ -1350,6 +1350,34 @@ class AnalyzePage(QWidget):
             return None
         return self._pipeline_for_snapshot(snapshot, Path(output_text).resolve())
 
+    def prepare_saved_inputs(self) -> tuple[Path, Path, object, dict] | None:
+        """Return ``(source, output_dir, options, recipe)`` for loading saved results, or log why not.
+
+        Unlike :meth:`prepare_analysis_pipeline` this does not require Condense; the
+        output directory must already hold the earlier session's outputs.
+        """
+        if self.is_busy() or self.state.source_path is None or not self.state.sequences:
+            self._log("ERROR: load a header and wait for processing to finish before loading saved results.")
+            return None
+        if self._settings_error:
+            self._log("ERROR: settings could not be loaded; repair the configuration before loading saved results.")
+            return None
+        output_text = self.output_input.text().strip()
+        if not output_text:
+            self._log("ERROR: choose the earlier output (cycle plots) directory on Analyze.")
+            return None
+        output = Path(output_text).resolve()
+        if not output.is_dir():
+            self._log(f"ERROR: output directory not found: {output}")
+            return None
+        try:
+            snapshot = build_processing_snapshot(self._inputs(), self.state.header.get("experimentalDetails", ""))
+        except ValueError as exc:
+            self._log(f"ERROR: {exc}")
+            return None
+        self.state.output_dir = output
+        return Path(self.state.source_path), output, snapshot.to_options(), copy.deepcopy(self.state.sequences)
+
     def run_operation(
         self,
         label: str,

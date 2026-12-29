@@ -18,10 +18,13 @@ from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 import _helpers  # noqa: F401  (adds the repository root to sys.path)
-from _advanced_fixture import write_advanced_run
+from _advanced_fixture import VALVE_NAMES, write_advanced_run
+from data_parser import read_header
+from pipeline import ProcessingOptions, ReactorPipeline
 from reactor_ui.models.analysis_state import AnalysisState
 from reactor_ui.pages.advanced_analysis_page import AdvancedAnalysisPage
 from reactor_ui.pages.analyze_page import AnalyzePage
+from sequence_utils import convert_sequence
 
 
 class AdvancedAnalysisPageTests(unittest.TestCase):
@@ -102,6 +105,34 @@ class AdvancedAnalysisPageTests(unittest.TestCase):
         self.page.compute()
         self.assertIsNone(self.page.result)
         self.assertIn("run Condense", self.analyze.log_box.toPlainText())
+
+    def test_load_saved_results_without_condense(self):
+        seq = convert_sequence(read_header(self.raw)["valveSequence"])
+        options = ProcessingOptions(
+            valve_names=dict(VALVE_NAMES), write_condensed_json=True, add_ise=True,
+            ise_file_path=str(self.ise), fps=20,
+        )
+        pipe = ReactorPipeline(self.raw, str(self.output), seq, options)
+        try:
+            pipe.run_all()
+        finally:
+            pipe.cleanup()
+        condensed = self.raw.with_name(f"{self.raw.stem}_condensed.json")
+        self.analyze.source_input.setText(str(condensed))
+        self.analyze._load_header()
+        self.wait_for_worker()
+        self.analyze.ise_file.setText("")
+        self.app.processEvents()
+
+        self.assertFalse(self.page.compute_button.isEnabled())
+        self.assertTrue(self.page.load_saved_button.isEnabled())
+        self.page.load_saved_button.click()
+        self.wait_for_worker()
+        self.assertIsNotNone(self.page.result, self.analyze.log_box.toPlainText())
+        self.assertEqual(self.page.cycle_model.rowCount(), 18)
+        self.assertEqual(self.state.pipeline.stage if self.state.pipeline else "none", "none")
+        self.assertIn("saved results", self.page.inputs_label.text())
+        self.assertTrue(any(s.growth for s in self.page.result.summaries))
 
     def test_compute_edit_figure_export_and_restore(self):
         self.condense()
