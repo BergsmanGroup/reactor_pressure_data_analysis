@@ -239,7 +239,7 @@ class HeaderEditorTests(unittest.TestCase):
         self.assertIn("test failure", critical.call_args.args[2])
         self.assertIn(".bak-", critical.call_args.args[2])
         self.assertIsNone(self.state.source_path)
-        self.assertFalse(self.page.run_all_button.isEnabled())
+        self.assertFalse(self.page.process_button.isEnabled())
 
     def test_header_without_sequence_remains_editable_but_not_processable(self):
         records = self.source.read_text(encoding="utf-8").splitlines()
@@ -252,7 +252,7 @@ class HeaderEditorTests(unittest.TestCase):
         self.assertEqual(self.state.source_path, self.source.resolve())
         self.assertFalse(self.state.sequences)
         self.assertTrue(self.page.edit_header_button.isEnabled())
-        self.assertFalse(self.page.run_all_button.isEnabled())
+        self.assertFalse(self.page.process_button.isEnabled())
         dialog = HeaderEditorDialog(self.state.header, self.source, self.header_path)
         self.assertEqual(dialog.timing_model.rowCount(), 1)
 

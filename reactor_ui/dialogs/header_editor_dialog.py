@@ -106,7 +106,15 @@ def _username(base: str, details: dict, rows: list[list[str]]) -> str:
 
 
 class HeaderEditorDialog(QDialog):
-    def __init__(self, payload: dict, source: Path, header_path: Path | None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        payload: dict,
+        source: Path,
+        header_path: Path | None,
+        parent: QWidget | None = None,
+        *,
+        package_mode: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Edit Data Header")
         self.resize(1250, 850)
@@ -120,12 +128,16 @@ class HeaderEditorDialog(QDialog):
 
         layout = QVBoxLayout(self)
         warning = QLabel(
+            "Saving updates the data header inside this analysis package and regenerates the affected results."
+            if package_mode else
             "Changes are only a draft here. Saving will show a complete file-change plan and require confirmation.",
             self,
         )
         warning.setWordWrap(True)
         layout.addWidget(warning)
-        self.path_label = QLabel(f"Selected data: {source}\nHeader text: {header_path or '(not selected)'}", self)
+        self.path_label = QLabel(
+            f"Packaged data: {source}" if package_mode
+            else f"Selected data: {source}\nHeader text: {header_path or '(not selected)'}", self)
         self.path_label.setWordWrap(True)
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.path_label)
@@ -207,6 +219,9 @@ class HeaderEditorDialog(QDialog):
         right_column.addStretch(1)
         self.save_text = QCheckBox("Also update or create the selected header text file", self)
         self.align_names = QCheckBox("Rename existing associated files to match the username", self)
+        if package_mode:
+            self.save_text.hide()
+            self.align_names.hide()
         metadata_scroll = QScrollArea(splitter)
         metadata_scroll.setWidgetResizable(True)
         metadata_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -285,8 +300,8 @@ class HeaderEditorDialog(QDialog):
             field.textChanged.connect(self._refresh_username)
         self._populate(self._payload)
         self.auto_username.setChecked(True)
-        self.save_text.setChecked(True)
-        self.align_names.setChecked(True)
+        self.save_text.setChecked(not package_mode)
+        self.align_names.setChecked(not package_mode)
         self._set_editing_enabled(False)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)

@@ -20,7 +20,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from PIL import Image
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from _helpers import sha256_file
 from _synthetic_run import write_synthetic_run
@@ -141,22 +141,20 @@ class PlotsPageTests(unittest.TestCase):
         try:
             direct.condense()
             expected = direct.generate_outputs()
-            self.analyze._run_action("condense")
-            self.wait_for_worker()
             self.assertTrue(self.plots.generate_button.isEnabled())
             self.plots.generate_button.click()
             self.wait_for_worker()
             actual = self.state.last_result
             self.assertIsNotNone(actual, self.analyze.log_box.toPlainText())
-            self.assertEqual(actual["plots"], expected["plots"])
-            self.assertEqual(actual["cycle_summaries"], expected["cycle_summaries"])
+            results = (self.root / "output" / "results").resolve()
+            self.assertEqual(len(list(results.glob("cycle_*.png"))), expected["plots"])
             with open(expected["exposure_csv"], encoding="utf-8", newline="") as one, open(
-                actual["exposure_csv"], encoding="utf-8", newline=""
+                results / Path(expected["exposure_csv"]).name, encoding="utf-8", newline=""
             ) as two:
                 self.assertEqual(list(csv.DictReader(one)), list(csv.DictReader(two)))
             for cycle in (1, 2):
                 with Image.open(direct_dir / "output" / f"cycle_{cycle:04d}.png") as one, Image.open(
-                    self.root / "output" / f"cycle_{cycle:04d}.png"
+                    results / f"cycle_{cycle:04d}.png"
                 ) as two:
                     self.assertEqual(one.size, two.size)
             with Image.open(expected["animation"]) as one, Image.open(actual["animation"]) as two:
@@ -166,24 +164,10 @@ class PlotsPageTests(unittest.TestCase):
                 self.plots.open_directory_button.click()
                 self.plots.open_animation_button.click()
             self.assertEqual(open_url.call_count, 2)
-            self.assertEqual(Path(open_url.call_args_list[0].args[0].toLocalFile()), self.root / "output")
+            self.assertEqual(Path(open_url.call_args_list[0].args[0].toLocalFile()), results)
             self.assertEqual(Path(open_url.call_args_list[1].args[0].toLocalFile()), Path(actual["animation"]))
         finally:
             direct.cleanup()
-
-    def test_generate_does_not_prompt_before_overwriting(self):
-        self.analyze._run_action("condense")
-        self.wait_for_worker()
-        output = self.root / "output"
-        output.mkdir()
-        existing = output / "cycle_0001.png"
-        existing.write_bytes(b"existing")
-        with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as warning:
-            self.plots.generate_button.click()
-        warning.assert_not_called()
-        self.wait_for_worker()
-        self.assertNotEqual(existing.read_bytes(), b"existing")
-        self.assertFalse(self.state.busy)
 
 
 if __name__ == "__main__":

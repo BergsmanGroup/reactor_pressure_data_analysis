@@ -188,8 +188,7 @@ class PlotsPage(QWidget):
         self.previous_button.setEnabled(ready and self.cycle.value() > self.cycle.minimum())
         self.next_button.setEnabled(ready and self.cycle.value() < self.cycle.maximum())
         self.preview_button.setEnabled(ready)
-        pipeline = self.state.pipeline
-        self.generate_button.setEnabled(ready and pipeline is not None and pipeline.stage != "none")
+        self.generate_button.setEnabled(ready)
         self.open_directory_button.setEnabled(
             not self.state.busy and self.state.output_dir is not None and self.state.output_dir.is_dir()
         )

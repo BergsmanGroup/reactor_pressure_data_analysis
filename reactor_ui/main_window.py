@@ -105,6 +105,7 @@ class MainWindow(QMainWindow):
             self.page_stack.addWidget(page)
             self._add_navigation_button(page_id, label)
 
+        self.analyze_page.preview_requested.connect(lambda: self.show_page("plots"))
         self._buttons["analyze"].setChecked(True)
         self.page_stack.setCurrentWidget(self._pages["analyze"])
 

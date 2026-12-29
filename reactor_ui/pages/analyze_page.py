@@ -1,19 +1,16 @@
-"""Analysis controls and background execution of the existing pipeline."""
+"""Stepped Analyze workflow: open data or a package, process, and update results."""
 
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
-import difflib
 import json
-import os
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QThread, Qt, Slot
-from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor, QTextFormat, QTextOption
+from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -24,6 +21,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -31,31 +29,36 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from analysis_metadata import (
     append_valve_name_log,
-    default_output_directory,
     details_valve_names,
     parse_experimental_details,
     predicted_header_text_path,
     reactor_type_from_filename,
     sequence_note_text,
 )
-from data_parser import (
-    condensed_path,
-    detect_sample_interval_s,
-    detect_temperature_zones_fast,
-    is_condensed_file,
-    load_service_config_data,
-    load_temperature_data,
-    read_header,
-    temperature_zones,
+from analysis_package import (
+    AnalysisPackage,
+    PackageError,
+    default_package_path,
+    export_zip,
+    import_zip,
+    is_package_path,
+    package_root_for,
 )
-from header_text import associated_header_artifacts, compare_header_payloads, format_human_json, parse_header_text
+from analysis_workflow import (
+    AnalysisRequest,
+    plan_update,
+    preview_pipeline,
+    run_analysis,
+    sequences_for,
+)
+from data_parser import detect_temperature_zones_fast, is_condensed_file, read_header
+from header_text import associated_header_artifacts, compare_header_payloads, parse_header_text
 from pipeline import ReactorPipeline
 from reactor_ui.adapters.analysis_controller import (
     AnalysisInputs,
@@ -75,15 +78,19 @@ from reactor_ui.dialogs.header_editor_dialog import HeaderEditorDialog
 from reactor_ui.dialogs.header_plan_dialog import HeaderPlanDialog
 from reactor_ui.models.analysis_state import AnalysisState
 from reactor_ui.models.recipe_timing import compute_run_timing
-from reactor_ui.theme import COLORS
+from reactor_ui.widgets.analyze.common import button_row, path_row
+from reactor_ui.widgets.analyze.compare_headers import show_header_comparison
+from reactor_ui.widgets.analyze.data_step import DataStepMixin
 from reactor_ui.widgets.card import Card
 from reactor_ui.widgets.page_header import PageHeader
-from reactor_ui.workers.pipeline_worker import OperationWorker, PipelineWorker
+from reactor_ui.workers.pipeline_worker import OperationWorker
 from sequence_utils import convert_sequence
 from settings_store import load_settings_state, save_settings_state
 
 
-class AnalyzePage(QWidget):
+class AnalyzePage(DataStepMixin, QWidget):
+    preview_requested = Signal()
+
     def __init__(
         self,
         state: AnalysisState,
@@ -111,19 +118,24 @@ class AnalyzePage(QWidget):
         self._result_handler: Callable[[object], None] | None = None
         self._failure_handler: Callable[[str], None] | None = None
         self._reload_after_work = False
-        self._action = ""
         self._reactor: str | None = None
-        self._condense_signature: tuple | None = None
-        self._pending_signature: tuple | None = None
+        self._package: AnalysisPackage | None = None
+        self._loaded_path: Path | None = None
+        self._auto_output = ""
+        self._rebuild_from_source = False
+        self._preview_key: tuple | None = None
         self._valve_fields: dict[int, QLineEdit] = {}
         self._temperature_checks: dict[str, QCheckBox] = {}
         self._plot_checks: dict[str, QCheckBox] = {}
-        self._detected_source: str | tuple[str, ...] | None = None
+        self._plan_timer = QTimer(self)
+        self._plan_timer.setSingleShot(True)
+        self._plan_timer.setInterval(250)
+        self._plan_timer.timeout.connect(self._update_plan)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(10)
-        self.header = PageHeader("Analyze", "Process reactor data and inspect the resulting files.", self)
+        self.header = PageHeader("Analyze", "Process a run into a reloadable analysis package.", self)
         layout.addWidget(self.header)
         self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.content_splitter.setChildrenCollapsible(False)
@@ -150,15 +162,21 @@ class AnalyzePage(QWidget):
         self.state.settings_changed.connect(self._settings_changed)
         self.source_input.textChanged.connect(self._source_changed)
         self.output_input.textChanged.connect(self._output_changed)
-        self.write_condensed.toggled.connect(self._refresh_paths)
         self.temperature_directory.textChanged.connect(self._temperature_source_changed)
         self.temperature_files.textChanged.connect(self._temperature_source_changed)
         self.temperature_mode.currentIndexChanged.connect(self._temperature_source_changed)
         self.ise_file.textChanged.connect(self._refresh_buttons)
+        for field in (self.xlim, self.ylim, self.shift, self.wait, self.fps, self.leakrate_reduction,
+                      self.blank_rows, self.grid_x_spacing, self.grid_y_spacing,
+                      self.temperature_interval, self.ise_valve, self.ise_first_cycle):
+            field.textChanged.connect(self._schedule_plan)
+        for box in (self.grid_x, self.grid_y, self.cold_storage):
+            box.toggled.connect(self._schedule_plan)
         if self._settings_error:
             self._log(f"ERROR loading settings ({self.settings_path}): {self._settings_error}")
-        self._refresh_paths()
         self._refresh_buttons()
+        self._update_plan()
+        self._show_results()
 
     def set_compact(self, compact: bool) -> None:
         self.header.set_compact(compact)
@@ -167,6 +185,8 @@ class AnalyzePage(QWidget):
         self.options_column.setMaximumWidth(16777215 if compact else 420)
         self.content_splitter.setOrientation(Qt.Orientation.Vertical if compact else Qt.Orientation.Horizontal)
         self.content_splitter.setSizes([500, 350] if compact else [950, 380])
+
+    # -- layout --------------------------------------------------------------
 
     @staticmethod
     def _scroll_column(parent: QWidget) -> tuple[QScrollArea, QWidget, QVBoxLayout]:
@@ -180,249 +200,64 @@ class AnalyzePage(QWidget):
         scroll.setWidget(contents)
         return scroll, contents, layout
 
-    @staticmethod
-    def _path_row(parent: QWidget, button_text: str, action: Callable[[], None]) -> tuple[QWidget, QLineEdit]:
-        row = QWidget(parent)
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        entry = QLineEdit(row)
-        button = QPushButton(button_text, row)
-        button.clicked.connect(action)
-        layout.addWidget(entry, 1)
-        layout.addWidget(button)
-        return row, entry
+    def _button(self, parent: QWidget, text: str, action: Callable[[], None], tone: str = "") -> QPushButton:
+        button = QPushButton(text, parent)
+        if tone:
+            button.setProperty("actionTone", tone)
+        button.clicked.connect(lambda _=False: action())
+        return button
 
     def _build_left(self) -> QScrollArea:
         scroll, contents, layout = self._scroll_column(self)
-        files = Card("Input and Header", contents, accent="info")
-        file_form_widget = QWidget(files)
-        file_form = QFormLayout(file_form_widget)
-        file_form.setContentsMargins(0, 0, 0, 0)
-        file_row, self.source_input = self._path_row(files, "Browse...", self._browse_source)
-        self.source_input.setAccessibleName("Reactor data file")
-        file_form.addRow("Data file", file_row)
-        header_row, self.header_text_input = self._path_row(files, "Browse...", self._browse_header_text)
+        card = Card("1 · Open", contents, accent="info")
+        form_widget = QWidget(card)
+        form = QFormLayout(form_widget)
+        form.setContentsMargins(0, 0, 0, 0)
+        source_row, self.source_input = path_row(card, "Browse...", self._browse_source)
+        self.source_input.setAccessibleName("Reactor data file or analysis package")
+        self.source_input.setPlaceholderText("Raw data, condensed data, package folder, or package zip")
+        form.addRow("Data", source_row)
+        header_row, self.header_text_input = path_row(card, "Browse...", self._browse_header_text)
         self.header_text_input.setAccessibleName("Header text file")
         self.header_text_input.setPlaceholderText("Optional header text file")
-        file_form.addRow("Header text", header_row)
-        files.add_widget(file_form_widget)
-        header_buttons = QWidget(files)
-        header_layout = QHBoxLayout(header_buttons)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        self.load_header_button = QPushButton("Load Header", header_buttons)
-        self.load_header_button.setProperty("actionTone", "info")
-        self.load_header_button.clicked.connect(self._load_header)
-        self.header_status = QLabel("No header loaded.", header_buttons)
+        form.addRow("Header text", header_row)
+        output_row, self.output_input = path_row(card, "Browse...", self._browse_output)
+        self.output_input.setAccessibleName("Analysis package folder")
+        self.output_input.setPlaceholderText("Created beside the data file")
+        form.addRow("Package", output_row)
+        card.add_widget(form_widget)
+        self.load_header_button = self._button(card, "Open", self._load_header, "info")
+        self.open_package_button = self._button(card, "Open Package Folder...", self._browse_package)
+        card.add_widget(button_row(card, self.load_header_button, self.open_package_button))
+        self.header_status = QLabel("Nothing loaded.", card)
         self.header_status.setWordWrap(True)
         self.header_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        header_layout.addWidget(self.load_header_button)
-        self.compare_button = QPushButton("Compare Headers", header_buttons)
-        self.compare_button.clicked.connect(self._compare_headers)
-        header_layout.addWidget(self.compare_button)
-        header_layout.addWidget(self.header_status, 1)
-        files.add_widget(header_buttons)
-        header_actions = QWidget(files)
-        header_action_layout = QHBoxLayout(header_actions)
-        header_action_layout.setContentsMargins(0, 0, 0, 0)
-        self.edit_header_button = QPushButton("View/Edit Header...", header_actions)
-        self.edit_header_button.setProperty("actionTone", "warning")
-        self.edit_header_button.clicked.connect(self._edit_header)
-        self.use_header_text_button = QPushButton("Use Header Text as Data Header...", header_actions)
-        self.use_header_text_button.setProperty("actionTone", "warning")
-        self.use_header_text_button.clicked.connect(self._use_header_text)
-        header_action_layout.addWidget(self.edit_header_button)
-        header_action_layout.addWidget(self.use_header_text_button)
-        header_action_layout.addStretch(1)
-        files.add_widget(header_actions)
-        header_warning = QLabel("Header changes require a file-by-file confirmation and backups.", files)
-        header_warning.setWordWrap(True)
-        header_warning.setStyleSheet(f"color: {COLORS['warning']};")
-        files.add_widget(header_warning)
-        layout.addWidget(files)
-
-        temperature = Card("Temperature Data", contents, accent="success")
-        self.add_temperature = QCheckBox("Add temperature data to condensed output", temperature)
-        temperature.add_widget(self.add_temperature)
-        self.temperature_mode = QComboBox(temperature)
-        self.temperature_mode.addItems(["Log directory", "Specific log files"])
-        temperature_tools = QWidget(temperature)
-        temperature_tools_layout = QHBoxLayout(temperature_tools)
-        temperature_tools_layout.setContentsMargins(0, 0, 0, 0)
-        temperature_tools_layout.addWidget(QLabel("Source type:", temperature_tools))
-        temperature_tools_layout.addWidget(self.temperature_mode)
-        temperature_tools_layout.addStretch(1)
-        temperature.add_widget(temperature_tools)
-        temperature_paths = QWidget(temperature)
-        temperature_form = QFormLayout(temperature_paths)
-        temperature_form.setContentsMargins(0, 0, 0, 0)
-        directory_row, self.temperature_directory = self._path_row(temperature, "Browse...", self._browse_temperature_directory)
-        self.temperature_directory_row = directory_row
-        self.temperature_directory.setAccessibleName("Temperature log directory")
-        temperature_form.addRow("Directory", directory_row)
-        files_row, self.temperature_files = self._path_row(temperature, "Choose files...", self._browse_temperature_files)
-        self.temperature_files_row = files_row
-        self.temperature_files.setAccessibleName("Temperature log files separated by semicolons")
-        temperature_form.addRow("Log files", files_row)
-        temperature.add_widget(temperature_paths)
-        temperature_status = QWidget(temperature)
-        temperature_status_layout = QHBoxLayout(temperature_status)
-        temperature_status_layout.setContentsMargins(0, 0, 0, 0)
-        self.detect_zones_button = QPushButton("Detect Temperature Zones", temperature_status)
-        self.detect_zones_button.setProperty("actionTone", "success")
-        self.detect_zones_button.clicked.connect(self._detect_zones)
-        temperature_status_layout.addWidget(self.detect_zones_button)
-        thorough_button = QPushButton("Thorough Zone Scan", temperature_status)
-        thorough_button.setProperty("actionTone", "info")
-        thorough_button.clicked.connect(self._detect_zones_thorough)
-        self.thorough_zones_button = thorough_button
-        temperature_status_layout.addWidget(thorough_button)
-        self.interval_label = QLabel("Zones not detected.", temperature_status)
-        self.interval_label.setObjectName("mutedText")
-        temperature_status_layout.addWidget(self.interval_label, 1)
-        temperature.add_widget(temperature_status)
-        self.temperature_warning = QLabel(temperature)
-        self.temperature_warning.setWordWrap(True)
-        self.temperature_warning.setStyleSheet(f"color: {COLORS['warning']};")
-        self.temperature_warning.hide()
-        temperature.add_widget(self.temperature_warning)
-        self.temperature_zone_widget = QWidget(temperature)
-        self.temperature_zone_layout = QGridLayout(self.temperature_zone_widget)
-        self.temperature_zone_layout.setContentsMargins(0, 0, 0, 0)
-        self.temperature_zone_layout.setColumnStretch(3, 1)
-        temperature.add_widget(self.temperature_zone_widget)
-        interval_row = QWidget(temperature)
-        interval_layout = QFormLayout(interval_row)
-        interval_layout.setContentsMargins(0, 0, 0, 0)
-        self.temperature_interval = QLineEdit(interval_row)
-        self.temperature_interval.setText("15")
-        self.temperature_interval.setMaximumWidth(128)
-        self.temperature_interval.setAccessibleName("Temperature sample interval in seconds")
-        interval_layout.addRow("Sample interval (s; blank = all)", self.temperature_interval)
-        temperature.add_widget(interval_row)
-        layout.addWidget(temperature)
-
-        ise = Card("iSE Thickness Data", contents)
-        ise_row, self.ise_file = self._path_row(ise, "Browse...", self._browse_ise)
-        self.ise_file.setAccessibleName("iSE thickness CSV")
-        ise.add_widget(ise_row)
-        ise_form_widget = QWidget(ise)
-        ise_form = QGridLayout(ise_form_widget)
-        ise_form.setContentsMargins(0, 0, 0, 0)
-        self.ise_valve = QLineEdit("Valve7", ise_form_widget)
-        self.ise_valve.setMaximumWidth(128)
-        self.ise_valve.setAccessibleName("iSE valve")
-        self.ise_first_cycle = QLineEdit("1.0", ise_form_widget)
-        self.ise_first_cycle.setMaximumWidth(100)
-        self.ise_first_cycle.setAccessibleName("iSE first cycle or half-cycle")
-        ise_form.addWidget(QLabel("Valve", ise_form_widget), 0, 0)
-        ise_form.addWidget(self.ise_valve, 0, 1)
-        ise_form.addWidget(QLabel("First cycle / half-cycle", ise_form_widget), 0, 2)
-        ise_form.addWidget(self.ise_first_cycle, 0, 3)
-        ise_form.setColumnStretch(4, 1)
-        ise.add_widget(ise_form_widget)
-        layout.addWidget(ise)
-
-        output = Card("Output and File Ownership", contents, accent="warning")
-        output_row, self.output_input = self._path_row(output, "Browse...", self._browse_output)
-        self.output_input.setAccessibleName("Output directory")
-        output.add_widget(output_row)
-        self.path_summary = QPlainTextEdit(output)
-        self.path_summary.setReadOnly(True)
-        self.path_summary.setTabChangesFocus(True)
-        self.path_summary.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        self.path_summary.setMinimumHeight(96)
-        self.path_summary.setMaximumHeight(128)
-        self.path_summary.setAccessibleName("Source, working, and output paths")
-        output.add_widget(self.path_summary)
-        self.overwrite_warning = QLabel(output)
-        self.overwrite_warning.setWordWrap(True)
-        self.overwrite_warning.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.overwrite_warning.setStyleSheet(f"color: {COLORS['warning']};")
-        output.add_widget(self.overwrite_warning)
-        layout.addWidget(output)
+        card.add_widget(self.header_status)
+        self.compare_button = self._button(card, "Compare Headers", self._compare_headers)
+        self.edit_header_button = self._button(card, "View/Edit Header...", self._edit_header, "warning")
+        card.add_widget(button_row(card, self.compare_button, self.edit_header_button))
+        self.use_header_text_button = self._button(
+            card, "Use Header Text as Data Header...", self._use_header_text, "warning")
+        card.add_widget(self.use_header_text_button)
+        layout.addWidget(card)
+        layout.addWidget(self._build_data_step(contents))
         layout.addStretch(1)
         return scroll
 
-    def _build_processing(self, parent: QWidget) -> Card:
-        processing = Card("Processing", parent, accent="success")
-        run_all_row = QWidget(processing)
-        run_all_layout = QHBoxLayout(run_all_row)
-        run_all_layout.setContentsMargins(0, 0, 0, 0)
-        self.run_all_button = QPushButton("Run All", run_all_row)
-        self.run_all_button.setObjectName("primaryButton")
-        self.run_all_button.clicked.connect(lambda: self._run_action("run_all"))
-        run_all_layout.addWidget(self.run_all_button)
-        run_all_checks = QWidget(run_all_row)
-        run_all_checks_layout = QVBoxLayout(run_all_checks)
-        run_all_checks_layout.setContentsMargins(0, 0, 0, 0)
-        run_all_checks_layout.setSpacing(2)
-        self.run_all_temperature = QCheckBox("Attach temperature data", run_all_checks)
-        self.add_ise = QCheckBox("Attach iSE data", run_all_checks)
-        run_all_checks_layout.addWidget(self.run_all_temperature)
-        run_all_checks_layout.addWidget(self.add_ise)
-        run_all_layout.addWidget(run_all_checks)
-        run_all_layout.addStretch(1)
-        processing.add_widget(run_all_row)
-        self.progress = QProgressBar(processing)
-        self.progress.setRange(0, 100)
-        processing.add_widget(self.progress)
-        self.progress_label = QLabel("Idle", processing)
-        processing.add_widget(self.progress_label)
-        buttons_widget = QWidget(processing)
-        buttons = QGridLayout(buttons_widget)
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.setColumnStretch(2, 1)
-        self.stage_buttons: dict[str, QPushButton] = {}
-        for index, (action, title) in enumerate(
-            (
-                ("condense", "1. Condense"),
-                ("label_phases", "2. Label Phases"),
-                ("attach_temperature", "3. Attach Temperature"),
-                ("attach_ise", "4. Attach iSE"),
-                ("generate_outputs", "6. Generate Outputs"),
-            )
-        ):
-            button = QPushButton(title, buttons_widget)
-            button.setProperty(
-                "actionTone",
-                {"condense": "info", "label_phases": "info", "attach_temperature": "success",
-                 "attach_ise": "primary", "generate_outputs": "success"}[action],
-            )
-            button.clicked.connect(lambda _=False, name=action: self._run_action(name))
-            buttons.addWidget(button, index // 2, index % 2)
-            self.stage_buttons[action] = button
-        processing.add_widget(buttons_widget)
-        return processing
-
-    def _build_log(self) -> Card:
-        log_card = Card("Log", self, accent="info")
-        log_row = QWidget(log_card)
-        log_layout = QHBoxLayout(log_row)
-        log_layout.setContentsMargins(0, 0, 0, 0)
-        self.log_box = QPlainTextEdit(log_row)
-        self.log_box.setReadOnly(True)
-        self.log_box.setTabChangesFocus(True)
-        self.log_box.setMaximumBlockCount(1000)
-        self.log_box.setMinimumHeight(64)
-        self.log_box.setFont(QFont("JetBrains Mono", 10))
-        self.log_box.setStyleSheet(
-            "QPlainTextEdit { background-color: #000000; color: #F4F7FF; }"
-        )
-        self.log_box.setAccessibleName("Processing log")
-        log_layout.addWidget(self.log_box, 1)
-        clear = QPushButton("Clear Log", log_row)
-        clear.clicked.connect(self.log_box.clear)
-        log_layout.addWidget(clear, 0, Qt.AlignmentFlag.AlignTop)
-        log_card.add_widget(log_row)
-        return log_card
-
-    def _build_right(self) -> QScrollArea:
-        scroll, contents, layout = self._scroll_column(self)
-        options = Card("Analysis and Plot Options", contents, accent="info")
-        form_widget = QWidget(options)
+    def _build_options_step(self, parent: QWidget) -> Card:
+        card = Card("3 · Options", parent, accent="info")
+        self.options_toggle = QPushButton("Show options", card)
+        self.options_toggle.setCheckable(True)
+        self.options_toggle.toggled.connect(self._toggle_options)
+        card.add_widget(self.options_toggle)
+        self.options_body = QWidget(card)
+        body = QVBoxLayout(self.options_body)
+        body.setContentsMargins(0, 0, 0, 0)
+        form_widget = QWidget(self.options_body)
         form = QFormLayout(form_widget)
         form.setContentsMargins(0, 0, 0, 0)
         form.setHorizontalSpacing(12)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.xlim = QLineEdit("auto", form_widget)
         self.ylim = QLineEdit("auto", form_widget)
         self.shift = QLineEdit("0", form_widget)
@@ -448,40 +283,104 @@ class AnalyzePage(QWidget):
             form.addRow(label, field)
         self.grid_x = QCheckBox("X gridlines", form_widget)
         self.grid_y = QCheckBox("Y gridlines", form_widget)
-        self.write_condensed = QCheckBox("Write condensed data JSON", form_widget)
-        grids = QWidget(form_widget)
-        grid_layout = QHBoxLayout(grids)
-        grid_layout.setContentsMargins(0, 0, 0, 0)
-        grid_layout.addWidget(self.grid_x)
-        grid_layout.addWidget(self.grid_y)
-        grid_layout.addStretch(1)
-        form.addRow(grids)
-        form.addRow(self.write_condensed)
-        options.add_widget(form_widget)
-        options.add_widget(QLabel("Summary box temperature zones", options))
-        self.plot_zone_widget = QWidget(options)
+        form.addRow(button_row(form_widget, self.grid_x, self.grid_y))
+        body.addWidget(form_widget)
+        self.plot_zone_label = QLabel("Summary box temperature zones", self.options_body)
+        self.plot_zone_label.setWordWrap(True)
+        self.plot_zone_label.hide()
+        body.addWidget(self.plot_zone_label)
+        self.plot_zone_widget = QWidget(self.options_body)
         self.plot_zone_layout = QGridLayout(self.plot_zone_widget)
         self.plot_zone_layout.setContentsMargins(0, 0, 0, 0)
         self.plot_zone_layout.setColumnStretch(3, 1)
-        options.add_widget(self.plot_zone_widget)
-        layout.addWidget(options)
-        layout.addWidget(self._build_processing(contents))
+        body.addWidget(self.plot_zone_widget)
+        self.options_body.hide()
+        card.add_widget(self.options_body)
 
-        valves = Card("Valve Metadata", contents, accent="success")
-        self.valve_widget = QWidget(valves)
+        card.add_widget(QLabel("Valve names", card))
+        self.valve_widget = QWidget(card)
         self.valve_layout = QFormLayout(self.valve_widget)
         self.valve_layout.setContentsMargins(0, 0, 0, 0)
-        valves.add_widget(self.valve_widget)
-        self.valve_hint = QLabel("Load a header to display valve names.", valves)
+        card.add_widget(self.valve_widget)
+        self.valve_hint = QLabel("Open data to display valve names.", card)
         self.valve_hint.setObjectName("mutedText")
         self.valve_hint.setWordWrap(True)
-        valves.add_widget(self.valve_hint)
-        layout.addWidget(valves)
+        card.add_widget(self.valve_hint)
+        return card
+
+    def _toggle_options(self, shown: bool) -> None:
+        self.options_body.setVisible(shown)
+        self.options_toggle.setText("Hide options" if shown else "Show options")
+
+    def _build_process_step(self, parent: QWidget) -> Card:
+        card = Card("4 · Process", parent, accent="success")
+        self.process_button = self._button(card, "Process", self.process)
+        self.process_button.setObjectName("primaryButton")
+        self.more_button = QPushButton("More", card)
+        menu = QMenu(self.more_button)
+        self.rebuild_action = menu.addAction("Rebuild all from raw data")
+        self.rebuild_action.triggered.connect(lambda _=False: self.process(rebuild=True))
+        self.more_button.setMenu(menu)
+        card.add_widget(button_row(card, self.process_button, self.more_button))
+        self.plan_label = QLabel(card)
+        self.plan_label.setObjectName("mutedText")
+        self.plan_label.setWordWrap(True)
+        card.add_widget(self.plan_label)
+        self.progress = QProgressBar(card)
+        self.progress.setRange(0, 100)
+        card.add_widget(self.progress)
+        self.progress_label = QLabel("Idle", card)
+        card.add_widget(self.progress_label)
+        return card
+
+    def _build_results_step(self, parent: QWidget) -> Card:
+        card = Card("5 · Results", parent, accent="warning")
+        self.results_label = QLabel(card)
+        self.results_label.setWordWrap(True)
+        card.add_widget(self.results_label)
+        self.open_folder_button = self._button(card, "Open Folder", self._open_package_folder)
+        self.preview_button = self._button(card, "Preview", self.preview_requested.emit)
+        card.add_widget(button_row(card, self.open_folder_button, self.preview_button))
+        self.export_button = QPushButton("Export Zip", card)
+        menu = QMenu(self.export_button)
+        menu.addAction("Results only...").triggered.connect(lambda _=False: self._export(False))
+        menu.addAction("Complete (with raw data and logs)...").triggered.connect(
+            lambda _=False: self._export(True))
+        self.export_button.setMenu(menu)
+        card.add_widget(self.export_button)
+        return card
+
+    def _build_right(self) -> QScrollArea:
+        scroll, contents, layout = self._scroll_column(self)
+        layout.addWidget(self._build_options_step(contents))
+        layout.addWidget(self._build_process_step(contents))
+        layout.addWidget(self._build_results_step(contents))
         layout.addStretch(1)
         return scroll
 
-    def _restore_settings(self) -> None:
-        last = self.settings.get("last_processing_settings", {})
+    def _build_log(self) -> Card:
+        log_card = Card("Log", self, accent="info")
+        log_row = QWidget(log_card)
+        log_layout = QHBoxLayout(log_row)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+        self.log_box = QPlainTextEdit(log_row)
+        self.log_box.setReadOnly(True)
+        self.log_box.setTabChangesFocus(True)
+        self.log_box.setMaximumBlockCount(1000)
+        self.log_box.setMinimumHeight(64)
+        self.log_box.setFont(QFont("JetBrains Mono", 10))
+        self.log_box.setStyleSheet("QPlainTextEdit { background-color: #000000; color: #F4F7FF; }")
+        self.log_box.setAccessibleName("Processing log")
+        log_layout.addWidget(self.log_box, 1)
+        clear = QPushButton("Clear Log", log_row)
+        clear.clicked.connect(self.log_box.clear)
+        log_layout.addWidget(clear, 0, Qt.AlignmentFlag.AlignTop)
+        log_card.add_widget(log_row)
+        return log_card
+
+    # -- settings and form state --------------------------------------------
+
+    def _restore_values(self, last: dict) -> None:
         values = (
             (self.xlim, "xlim", "auto"),
             (self.ylim, "ylim", "auto"),
@@ -492,20 +391,22 @@ class AnalyzePage(QWidget):
             (self.blank_rows, "thickness_blank_rows", "0"),
             (self.grid_x_spacing, "grid_x_spacing", last.get("grid_spacing", "")),
             (self.grid_y_spacing, "grid_y_spacing", last.get("grid_spacing", "")),
-            (self.temperature_directory, "temperature_directory", ""),
             (self.ise_valve, "ise_valve", "Valve7"),
+            (self.ise_first_cycle, "ise_first_cycle", "1.0"),
+            (self.temperature_interval, "temperature_sample_interval_s", "15"),
         )
         for field, key, default in values:
             field.setText(str(last.get(key, default)))
-        files = last.get("temperature_file", "")
-        self.temperature_files.setText("; ".join(str(item) for item in files) if isinstance(files, list) else str(files))
-        self.temperature_interval.setText(str(last.get("temperature_sample_interval_s", "15")))
-        self.temperature_mode.setCurrentIndex(1 if last.get("temperature_source_mode") == "file" else 0)
         self.grid_x.setChecked(bool(last.get("grid_x", True)))
         self.grid_y.setChecked(bool(last.get("grid_y", True)))
-        self.write_condensed.setChecked(bool(last.get("write_condensed_json", True)))
-        self.add_temperature.setChecked(bool(last.get("add_temperature", True)))
-        self.run_all_temperature.setChecked(True)
+
+    def _restore_settings(self) -> None:
+        last = self.settings.get("last_processing_settings", {})
+        self._restore_values(last)
+        self.temperature_directory.setText(str(last.get("temperature_directory", "")))
+        files = last.get("temperature_file", "")
+        self.temperature_files.setText("; ".join(str(item) for item in files) if isinstance(files, list) else str(files))
+        self.temperature_mode.setCurrentIndex(1 if last.get("temperature_source_mode") == "file" else 0)
         self._temperature_source_changed()
 
     def _settings_changed(self, settings: object, origin: str) -> None:
@@ -516,22 +417,27 @@ class AnalyzePage(QWidget):
             return
         self.settings = copy.deepcopy(settings)
         self._settings_error = ""
+        if self._package is not None:
+            return  # An open package keeps its own settings.
         self._restore_settings()
         if self.state.source_path is not None:
             self._reactor = reactor_type_from_filename(self.state.source_path, self.settings.get("reactors", []))
             if self._reactor is None:
                 self.state.clear()
-                self._condense_signature = None
                 self.header_status.setText("The selected file's reactor type is no longer configured.")
                 self._log("ERROR: update reactor types and reload the data header before processing.")
             else:
                 details = parse_experimental_details(self.state.header.get("experimentalDetails", ""))
                 self._populate_valves(details)
-                if isinstance(details, dict) and "WaitTime" in details:
-                    self.wait.setText(str(details["WaitTime"]))
-                    self.wait.setReadOnly(True)
-        self._refresh_paths()
+                self._apply_header_wait(details)
         self._refresh_buttons()
+
+    def _apply_header_wait(self, details: object) -> None:
+        if isinstance(details, dict) and "WaitTime" in details:
+            self.wait.setText(str(details["WaitTime"]))
+            self.wait.setReadOnly(True)
+        else:
+            self.wait.setReadOnly(False)
 
     def is_busy(self) -> bool:
         return self._thread is not None
@@ -540,114 +446,120 @@ class AnalyzePage(QWidget):
         self.log_box.appendPlainText(message)
         self.state.log_message.emit(message)
 
+    def _reset_loaded(self) -> None:
+        was_package = self._package is not None
+        self._package = None
+        self._loaded_path = None
+        self._reactor = None
+        self._rebuild_from_source = False
+        self._preview_key = None
+        self.state.clear()
+        self.header_status.setText("Not opened yet.")
+        self.wait.setReadOnly(False)
+        self.output_input.setReadOnly(False)
+        if was_package:
+            self.output_input.clear()
+            self.ise_file.clear()
+            self.cold_storage.setChecked(True)
+            self._restore_settings()
+        self._populate_valves({})
+        self._output_changed()
+        self._show_results()
+
     def _source_changed(self) -> None:
         text = self.source_input.text().strip()
-        if self.state.source_path is not None and Path(text).resolve() != self.state.source_path:
-            self.state.clear()
-            self._condense_signature = None
-            self._reactor = None
-            self.header_status.setText("Header not loaded for this file.")
-            self.wait.setReadOnly(False)
-            self._populate_valves({})
-            self._output_changed()
+        if self.state.source_path is not None and (not text or Path(text).resolve() != self._loaded_path):
+            self._reset_loaded()
         predicted = predicted_header_text_path(text) if text else None
         self.header_text_input.setText(str(predicted) if predicted is not None else "")
-        self._refresh_paths()
         self._refresh_buttons()
 
-    def _output_changed(self, *_args) -> None:
+    def _package_dir(self) -> Path | None:
         text = self.output_input.text().strip()
-        output = Path(text).resolve() if text else None
+        return Path(text).resolve() if text else None
+
+    def _output_changed(self, *_args) -> None:
+        if self._package is not None:
+            output = self._package.results_dir
+        else:
+            root = self._package_dir()
+            output = root / "results" if root else None
         if output != self.state.output_dir:
             self.state.output_dir = output
             self.state.last_result = None
             self.state.changed.emit()
-        self._refresh_paths()
+        self._schedule_plan()
 
-    def _refresh_paths(self, *_args) -> None:
-        source_text = self.source_input.text().strip()
-        source = Path(source_text).resolve() if source_text else None
-        output_text = self.output_input.text().strip()
-        output_path = Path(output_text).resolve() if output_text else None
-        pipeline = self.state.pipeline
-        if pipeline is not None and pipeline.working_path is not None:
-            working_path = pipeline.working_path.resolve()
-        elif source is None:
-            working_path = None
-        elif not self.write_condensed.isChecked():
-            working_path = None
-        elif self.state.source_path == source and self.state.input_is_condensed:
-            working_path = source
-        else:
-            working_path = condensed_path(source)
-
-        base = source.parent if source is not None else None
-
-        def display_path(path: Path | None, missing: str) -> str:
-            if path is None:
-                return missing
-            if base is None:
-                return str(path)
-            try:
-                return str(path.relative_to(base))
-            except ValueError:
-                return os.path.relpath(path, base)
-
-        source_display = display_path(source, "(not selected)")
-        working_display = display_path(
-            working_path,
-            "(not selected)" if source is None else "(temporary file assigned when condensation starts)",
-        )
-        output_display = display_path(output_path, "(not selected)")
-        self.path_summary.setPlainText(
-            f"Source: {source_display}\nWorking: {working_display}\nOutput directory: {output_display}"
-        )
-        if self.state.source_path == source and self.state.input_is_condensed and self.write_condensed.isChecked():
-            self.overwrite_warning.setText("WARNING: the selected condensed input will be updated in place.")
-        elif self.write_condensed.isChecked() and working_path is not None and working_path.is_file():
-            self.overwrite_warning.setText("WARNING: an existing condensed working file may be overwritten.")
-        else:
-            self.overwrite_warning.setText(
-                "Generated output files may be overwritten; a stale thickness CSV may be removed."
-            )
-
-    def _refresh_buttons(self) -> None:
+    def _refresh_buttons(self, *_args) -> None:
         busy = self.is_busy()
         loaded = self.state.source_path is not None
-        usable = loaded and bool(self.state.sequences)
-        pipeline = self.state.pipeline
-        downstream = usable and pipeline is not None and pipeline.stage != "none"
         has_temperature_source = self._temperature_source() is not None
-        has_ise_source = bool(self.ise_file.text().strip())
-        if not has_temperature_source:
-            self.add_temperature.setChecked(False)
-            self.run_all_temperature.setChecked(False)
-        if not has_ise_source:
-            self.add_ise.setChecked(False)
         self.load_header_button.setEnabled(not busy)
+        self.open_package_button.setEnabled(not busy)
         self.compare_button.setEnabled(not busy and loaded)
         self.edit_header_button.setEnabled(not busy and loaded)
         self.use_header_text_button.setEnabled(not busy and loaded)
         self.detect_zones_button.setEnabled(not busy and has_temperature_source)
         self.thorough_zones_button.setEnabled(not busy and has_temperature_source)
-        self.run_all_button.setEnabled(not busy and usable)
-        self.run_all_temperature.setEnabled(not busy and has_temperature_source)
-        self.add_ise.setEnabled(not busy and has_ise_source)
-        for action, button in self.stage_buttons.items():
-            enabled = not busy and (usable if action == "condense" else downstream)
-            if action == "attach_temperature":
-                enabled = enabled and has_temperature_source
-            elif action == "attach_ise":
-                enabled = enabled and has_ise_source
-            button.setEnabled(enabled)
+        package = self._package
+        can_rebuild, reason = False, ""
+        if package is not None:
+            original = package.input("raw").get("original_path") or ""
+            can_rebuild = package.has_raw() or bool(original and Path(original).is_file())
+            if not can_rebuild:
+                reason = " (raw data is not stored in this package)"
+        self.more_button.setEnabled(not busy and package is not None)
+        self.rebuild_action.setEnabled(can_rebuild and not package.read_only)
+        self.rebuild_action.setText("Rebuild all from raw data" + reason)
+        for button in (self.open_folder_button, self.export_button, self.preview_button):
+            button.setEnabled(not busy and package is not None)
         self.source_input.setEnabled(not busy)
         self.output_input.setEnabled(not busy)
+        self._refresh_data_status()
+        self._schedule_plan()
+
+    def _schedule_plan(self, *_args) -> None:
+        if hasattr(self, "process_button"):
+            self._plan_timer.start()
+
+    def _update_plan(self) -> None:
+        self._plan_timer.stop()
+        if self.is_busy():
+            return
+        usable = self.state.source_path is not None and bool(self.state.sequences)
+        label, enabled, note = "Process", usable, ""
+        if self._package is not None:
+            label = "Update results"
+            if usable:
+                try:
+                    _snapshot, request = self._build_request()
+                    plan = plan_update(self._package, request)
+                except (OSError, ValueError, PackageError) as exc:
+                    note = str(exc)
+                else:
+                    label = plan["label"]
+                    enabled = label != "Up to date" and not plan["blocked"]
+                    note = plan["blocked"] or (
+                        "Will regenerate: " + ", ".join(plan["stale"]) if plan["stale"] else "")
+        elif usable:
+            note = "Creates the package and all results."
+        self.process_button.setText(label)
+        self.process_button.setEnabled(enabled)
+        self.plan_label.setText(note)
+
+    # -- opening -------------------------------------------------------------
 
     def _browse_source(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select Reactor Data", "", "JSON files (*.json);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Reactor Data or Package", "", "Reactor data or package (*.json *.zip);;All files (*)")
         if path:
             self.source_input.setText(path)
-            self.output_input.setText(str(default_output_directory(path)))
+            self._load_header()
+
+    def _browse_package(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Open Analysis Package Folder")
+        if path:
+            self.source_input.setText(path)
             self._load_header()
 
     def _browse_header_text(self) -> None:
@@ -656,39 +568,74 @@ class AnalyzePage(QWidget):
             self.header_text_input.setText(path)
 
     def _browse_output(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Select Output Directory")
+        if self._package is not None:
+            self._log("The package folder is fixed while a package is open.")
+            return
+        path = QFileDialog.getExistingDirectory(self, "Select an Empty Package Folder")
         if path:
             self.output_input.setText(path)
 
-    def _browse_ise(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select iSE Data", "", "CSV files (*.csv);;All files (*)")
-        if path:
-            self.ise_file.setText(path)
+    def _ask_existing_package(self, root: Path) -> str | None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Analysis package exists")
+        box.setText(f"An analysis package already exists:\n{root}")
+        box.setInformativeText("Open it, or rebuild its data and results from the selected data file?")
+        open_button = box.addButton("Open existing", QMessageBox.ButtonRole.AcceptRole)
+        rebuild_button = box.addButton("Rebuild from this file", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(open_button)
+        box.exec()
+        if box.clickedButton() is open_button:
+            return "open"
+        return "rebuild" if box.clickedButton() is rebuild_button else None
 
-    def _browse_temperature_directory(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Select Temperature Log Directory")
-        if path:
-            self.temperature_directory.setText(path)
-            self.temperature_mode.setCurrentIndex(0)
-            self._detect_zones()
-
-    def _browse_temperature_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "Select Temperature Logs", "", "Log files (*.jsonl *.log *.json);;All files (*)")
-        if paths:
-            self.temperature_files.setText("; ".join(paths))
-            self.temperature_mode.setCurrentIndex(1)
-            self._detect_zones()
+    def _confirm(self, title: str, message: str) -> bool:
+        return QMessageBox.question(
+            self, title, message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
 
     def _load_header(self) -> None:
+        if self.is_busy():
+            return
         text = self.source_input.text().strip()
         path = Path(text).resolve() if text else None
+        if path is not None and path.suffix.lower() == ".zip" and path.is_file():
+            self._import_package(path)
+            return
+        package_root = package_root_for(path) if path is not None and path.exists() else None
+        if package_root is not None:
+            self._open_package(package_root)
+            return
         if path is None or not path.is_file():
-            self._log("ERROR: select an existing reactor data file.")
+            self._log("ERROR: select an existing reactor data file or analysis package.")
             return
         reactor = reactor_type_from_filename(path, self.settings.get("reactors", []))
         if reactor is None:
             self._log("ERROR: filename must contain a configured reactor type and match the reactor data naming format.")
             return
+
+        if self._package is not None:
+            self._reset_loaded()
+        output = self.output_input.text().strip()
+        if not output or output == self._auto_output:
+            self._auto_output = str(default_package_path(path))
+            self.output_input.setText(self._auto_output)
+        root = self._package_dir()
+        rebuild = False
+        if is_package_path(root):
+            choice = self._ask_existing_package(root)
+            if choice == "open":
+                self._open_package(root)
+                return
+            if choice != "rebuild":
+                return
+            rebuild = True
+
+        temperature = self._temperature_source()
+        sources = temperature if isinstance(temperature, tuple) else (temperature,) if temperature else ()
+        detect = bool(sources) and all(Path(item).exists() for item in sources)
 
         def operation(_progress, log):
             log(f"Reading header: {path}")
@@ -705,180 +652,189 @@ class AnalyzePage(QWidget):
                     sequences = {}
             if not sequences:
                 log("WARNING: header has no usable sequence; processing is disabled until it is corrected.")
-            return header, sequences, is_condensed_file(path)
+            zones = None
+            if detect:
+                try:
+                    zones = detect_temperature_zones_fast(
+                        list(sources) if isinstance(temperature, tuple) else temperature)
+                except (OSError, ValueError) as exc:
+                    log(f"WARNING: could not check the temperature logs: {exc}")
+            return header, sequences, is_condensed_file(path), zones
 
         def loaded(result: object) -> None:
-            header, sequences, condensed = result
+            header, sequences, condensed, zones = result
             self.state.clear()
+            self._loaded_path = Path(self.source_input.text().strip()).resolve()
+            self._rebuild_from_source = rebuild
             self.state.source_path = path
             self.state.header = header
             self.state.sequences = sequences
             self.state.input_is_condensed = condensed
             self._reactor = reactor
-            self._condense_signature = None
             self._output_changed()
             self.ise_file.clear()
             details = parse_experimental_details(header.get("experimentalDetails", ""))
             self._populate_valves(details)
-            if isinstance(details, dict) and "WaitTime" in details:
-                self.wait.setText(str(details["WaitTime"]))
-                self.wait.setReadOnly(True)
-            else:
-                self.wait.setReadOnly(False)
+            self._apply_header_wait(details)
+            if zones is not None and temperature == self._temperature_source():
+                self._zones_detected(temperature, zones)
             self.header_status.setText(f"Loaded: {header.get('username', '')} ({len(sequences)} sequences)")
             self.header_status.setToolTip(self.header_status.text())
             self._log(f"Header loaded; {'condensed' if condensed else 'raw'} input.")
             self.state.changed.emit()
-            self._refresh_paths()
 
         self._start_worker(OperationWorker("Load header", operation), loaded)
 
-    def _populate_valves(self, details: object) -> None:
+    @staticmethod
+    def _read_package(root: Path) -> dict:
+        package = AnalysisPackage.open(root)
+        header = read_header(package.data_path)
+        try:
+            sequences = sequences_for(header)
+        except PackageError:
+            sequences = {}
+        return {"package": package, "header": header, "sequences": sequences, "warnings": package.verify()}
+
+    def _open_package(self, root: Path) -> None:
+        def operation(_progress, log):
+            log(f"Opening analysis package: {root}")
+            return self._read_package(root)
+
+        def opened(info: object) -> None:
+            self._apply_package(info)
+            for warning in info["warnings"]:
+                self._log(f"WARNING: {warning}")
+            if info["package"].read_only:
+                self._log("WARNING: this package was made by a newer version and is read-only.")
+
+        self._start_worker(OperationWorker("Open package", operation), opened)
+
+    def _apply_package(self, info: dict) -> None:
+        package: AnalysisPackage = info["package"]
+        manifest = package.manifest
+        root = package.root.resolve()
+        header = info["header"]
+        self._package = None
+        self.state.clear()
+        self.source_input.setText(str(root))
+        self._loaded_path = root
+        self._package = package
+        self._rebuild_from_source = False
+        self._preview_key = None
+        self._reactor = manifest["run"].get("reactor") or None
+        self.state.source_path = package.data_path.resolve()
+        self.state.header = header
+        self.state.sequences = info["sequences"]
+        self.state.input_is_condensed = True
+        self.state.package_dir = root
+        self.output_input.setText(str(root))
+        self.output_input.setReadOnly(True)
+        self._auto_output = ""
+        self._output_changed()
+        original = manifest["inputs"].get("raw", {}).get("original_path")
+        predicted = predicted_header_text_path(original) if original else None
+        self.header_text_input.setText(str(predicted) if predicted and Path(predicted).is_file() else "")
+
+        self._restore_values(manifest["options"])
+        self.cold_storage.setChecked(manifest["inputs"].get("raw", {}).get("status") != "referenced")
+        self.temperature_directory.clear()
+        self.temperature_files.clear()
+        self.ise_file.clear()
+        self._temperature_source_changed()
+        details = parse_experimental_details(header.get("experimentalDetails", ""))
+        self._populate_valves(details, manifest["valve_names"])
+        self._apply_header_wait(details)
+
+        animation = next((package.results_dir / name for name, item in manifest["results"].items()
+                          if item.get("artifact") == "animation"), None)
+        self.state.last_result = {"animation": str(animation)} if animation else None
+        self.header_status.setText(f"Package: {header.get('username', '')} ({len(info['sequences'])} sequences)")
+        self.header_status.setToolTip(str(root))
+        self._show_results()
+        self._refresh_buttons()
+        self.state.changed.emit()
+
+    def _import_package(self, zip_path: Path) -> None:
+        parent = QFileDialog.getExistingDirectory(self, "Extract Package Into", str(zip_path.parent))
+        if not parent:
+            return
+
+        def operation(_progress, log):
+            log(f"Extracting {zip_path.name}...")
+            return self._read_package(import_zip(zip_path, parent))
+
+        self._start_worker(OperationWorker("Import package", operation), self._apply_package)
+
+    def _show_results(self) -> None:
+        package = self._package
+        if package is None:
+            self.results_label.setText("Results appear here after processing.")
+            return
+        cycles = sum(1 for item in package.manifest["results"].values() if item.get("artifact") == "plots")
+        temperature = package.input("temperature").get("status")
+        ise = package.input("ise").get("status")
+        self.results_label.setText(
+            f"{cycles} cycle plots · temperature: "
+            f"{'included' if temperature in ('attached', 'in data') else 'not included'}"
+            f" · iSE: {'included' if ise == 'attached' else 'not included'}"
+        )
+
+    def _open_package_folder(self) -> None:
+        if self._package is None or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._package.root))):
+            self._log("ERROR: could not open the package folder.")
+
+    def _export(self, include_cold: bool) -> None:
+        if self._package is None or self.is_busy():
+            return
+        root = self._package.root.resolve()
+        suggestion = root.parent / f"{root.name}{'' if include_cold else '_results'}.zip"
+        path, _ = QFileDialog.getSaveFileName(self, "Export Package", str(suggestion), "Zip files (*.zip)")
+        if not path:
+            return
+
+        def operation(_progress, log):
+            log(f"Writing {path}...")
+            return export_zip(root, path, include_cold)
+
+        self._start_worker(
+            OperationWorker("Export package", operation),
+            lambda result: self._log(f"Package exported: {result}"),
+        )
+
+    # -- valves and headers ------------------------------------------------
+
+    def _populate_valves(self, details: object, packaged: dict | None = None) -> None:
         while self.valve_layout.count():
             item = self.valve_layout.takeAt(0)
             if item.widget() is not None:
                 item.widget().deleteLater()
         self._valve_fields.clear()
         numbers = sorted({number for seq in self.state.sequences.values() for number, _ in seq.get("valve_rows", [])})
-        saved = self.settings.get("last_valve_names", {})
-        if isinstance(saved, dict):
-            by_reactor = saved.get(self._reactor, {})
-            if not isinstance(by_reactor, dict):
+        if packaged is None:
+            saved = self.settings.get("last_valve_names", {})
+            if isinstance(saved, dict):
+                by_reactor = saved.get(self._reactor, {})
+                if not isinstance(by_reactor, dict):
+                    by_reactor = {}
+                if all(not isinstance(value, dict) for value in saved.values()):
+                    by_reactor = saved
+            else:
                 by_reactor = {}
-            if all(not isinstance(value, dict) for value in saved.values()):
-                by_reactor = saved
         else:
-            by_reactor = {}
+            by_reactor = packaged
         from_header = details_valve_names(details)
         for number in numbers:
             value = from_header.get(number, str(by_reactor.get(str(number), number)))
             entry = QLineEdit(value, self.valve_widget)
             entry.setAccessibleName(f"Valve {number} name")
             entry.setReadOnly(number in from_header)
+            entry.textChanged.connect(self._schedule_plan)
             self.valve_layout.addRow(f"Valve {number}", entry)
             self._valve_fields[number] = entry
         self.valve_hint.setText(
             "Names from the header are read-only; other names are saved per reactor."
-            if numbers else "Load a header to display valve names."
+            if numbers else "Open data to display valve names."
         )
-
-    def _temperature_source(self) -> str | tuple[str, ...] | None:
-        if self.temperature_mode.currentIndex() == 1:
-            files = tuple(part.strip() for part in self.temperature_files.text().split(";") if part.strip())
-            return files or None
-        return self.temperature_directory.text().strip() or None
-
-    def _temperature_source_changed(self, *_args) -> None:
-        file_mode = self.temperature_mode.currentIndex() == 1
-        self.temperature_directory_row.setVisible(not file_mode)
-        self.temperature_files_row.setVisible(file_mode)
-        self.temperature_directory.setEnabled(not file_mode)
-        self.temperature_files.setEnabled(file_mode)
-        self._detected_source = None
-        self._set_zones([], None)
-        self.temperature_warning.clear()
-        self.temperature_warning.hide()
-        self._refresh_buttons()
-
-    @staticmethod
-    def _clear_layout(layout: QGridLayout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-
-    def _set_zones(
-        self,
-        zones: list[str],
-        interval: float | None,
-        zone_names: dict[str, str] | None = None,
-    ) -> None:
-        self._clear_layout(self.temperature_zone_layout)
-        self._clear_layout(self.plot_zone_layout)
-        self._temperature_checks.clear()
-        self._plot_checks.clear()
-        zone_names = zone_names or {}
-        for index, zone in enumerate(zones):
-            label = f"Zone {zone}"
-            if zone_names.get(zone):
-                label += f": {zone_names[zone]}"
-            attach = QCheckBox(label, self.temperature_zone_widget)
-            plot = QCheckBox(label, self.plot_zone_widget)
-            attach.setChecked(True)
-            plot.setChecked(True)
-            self.temperature_zone_layout.addWidget(attach, index // 3, index % 3)
-            self.plot_zone_layout.addWidget(plot, index // 3, index % 3)
-            self._temperature_checks[zone] = attach
-            self._plot_checks[zone] = plot
-        self.interval_label.setText(
-            f"Detected sample interval: {interval:g} s" if interval is not None else
-            ("No temperature zones found." if self._detected_source is not None else "Zones not detected.")
-        )
-
-    def _detect_zones(self) -> None:
-        source = self._temperature_source()
-        if source is None:
-            self._log("ERROR: select a temperature directory or log files first.")
-            return
-
-        def operation(_progress, log):
-            result = detect_temperature_zones_fast(list(source) if isinstance(source, tuple) else source)
-            zones, _names, _interval, warning = result
-            log(f"Detected {len(zones)} temperature zones from recent configuration and telemetry data.")
-            if warning:
-                log(warning)
-            return result
-
-        def detected(result: object) -> None:
-            zones, names, interval, warning = result
-            if source != self._temperature_source():
-                self._log("Temperature source changed; discarded the earlier zone scan.")
-                return
-            self._detected_source = source
-            self._set_zones(zones, interval, names)
-            self._set_temperature_warning(warning)
-            self._log("Detected temperature zones: " + (", ".join(zones) if zones else "none"))
-
-        self._start_worker(OperationWorker("Detect temperature zones", operation), detected)
-
-    def _detect_zones_thorough(self) -> None:
-        source = self._temperature_source()
-        if source is None:
-            self._log("ERROR: select a temperature directory or log files first.")
-            return
-
-        def operation(_progress, log):
-            samples = load_temperature_data(list(source) if isinstance(source, tuple) else source)
-            config_samples = load_service_config_data(list(source) if isinstance(source, tuple) else source)
-            names = next(
-                (dict(config.get("zone_names", {})) for _, config in reversed(config_samples)
-                 if config.get("zone_names")),
-                {},
-            )
-            zones = temperature_zones(samples)
-            warning = (
-                "WARNING: configured temperature zones do not match the zones "
-                "found during the thorough telemetry scan."
-                if names and set(names) != set(zones) else None
-            )
-            log(f"Read {len(samples)} temperature samples in the thorough zone scan.")
-            return zones, names, detect_sample_interval_s(samples), warning
-
-        def detected(result: object) -> None:
-            zones, names, interval, warning = result
-            if source != self._temperature_source():
-                self._log("Temperature source changed; discarded the earlier zone scan.")
-                return
-            self._detected_source = source
-            self._set_zones(zones, interval, names)
-            self._set_temperature_warning(warning)
-            self._log("Thoroughly detected temperature zones: " + (", ".join(zones) if zones else "none"))
-
-        self._start_worker(OperationWorker("Thorough temperature zone scan", operation), detected)
-
-    def _set_temperature_warning(self, warning: str | None) -> None:
-        self.temperature_warning.setText(warning or "")
-        self.temperature_warning.setVisible(bool(warning))
 
     def _compare_headers(self) -> None:
         source = self.state.source_path
@@ -896,119 +852,33 @@ class AnalyzePage(QWidget):
             raw, text, differences = result
             status = "valveSequence differs" if differences else "valveSequence matches"
             self._log(f"Header comparison: {status}. No files were written.")
-            dialog = QDialog(self)
-            dialog.setWindowTitle("Compare Headers")
-            dialog.resize(1100, 700)
-            layout = QVBoxLayout(dialog)
-            panes = QSplitter(Qt.Orientation.Horizontal, dialog)
-            views = []
-            rendered = [format_human_json(raw), format_human_json(text)]
-            for value in rendered:
-                view = QPlainTextEdit(panes)
-                view.setReadOnly(True)
-                view.setTabChangesFocus(True)
-                view.setFont(QFont("JetBrains Mono", 10))
-                view.setStyleSheet(
-                    "QPlainTextEdit { background-color: #000000; color: #F4F7FF; }"
-                )
-                view.setPlainText(value)
-                panes.addWidget(view)
-                views.append(view)
-            self._highlight_diff(views[0], views[1], rendered[0], rendered[1])
-            self._synchronize_diff_views(views[0], views[1])
-            layout.addWidget(panes)
-            close = QPushButton("Close", dialog)
-            close.clicked.connect(dialog.accept)
-            layout.addWidget(close)
-            dialog.exec()
+            show_header_comparison(self, raw, text)
 
         self._start_worker(OperationWorker("Compare headers", operation), compared)
-
-    @staticmethod
-    def _highlight_diff(
-        left: QPlainTextEdit,
-        right: QPlainTextEdit,
-        left_text: str,
-        right_text: str,
-    ) -> None:
-        colors = (QColor("#7A263A"), QColor("#1D6B4F"))
-        selections: tuple[list[QTextEdit.ExtraSelection], list[QTextEdit.ExtraSelection]] = ([], [])
-        lines = (left_text.splitlines(), right_text.splitlines())
-        matcher = difflib.SequenceMatcher(a=lines[0], b=lines[1], autojunk=False)
-        for tag, left_start, left_end, right_start, right_end in matcher.get_opcodes():
-            if tag == "equal":
-                continue
-            if tag in {"replace", "delete"}:
-                AnalyzePage._add_line_selections(selections[0], left.document(), left_start, left_end, colors[0])
-            if tag in {"replace", "insert"}:
-                AnalyzePage._add_line_selections(selections[1], right.document(), right_start, right_end, colors[1])
-        left.setExtraSelections(selections[0])
-        right.setExtraSelections(selections[1])
-
-    @staticmethod
-    def _add_line_selections(
-        selections: list[QTextEdit.ExtraSelection],
-        document,
-        start: int,
-        end: int,
-        color: QColor,
-    ) -> None:
-        for line_number in range(start, end):
-            cursor = QTextCursor(document)
-            cursor.movePosition(QTextCursor.MoveOperation.Start)
-            cursor.movePosition(QTextCursor.MoveOperation.Down, QTextCursor.MoveMode.MoveAnchor, line_number)
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfLine, QTextCursor.MoveMode.KeepAnchor)
-            selection = QTextEdit.ExtraSelection()
-            selection.cursor = cursor
-            selection.format = QTextCharFormat()
-            selection.format.setBackground(color)
-            selection.format.setForeground(QColor("#FFFFFF"))
-            selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
-            selections.append(selection)
-
-    @staticmethod
-    def _synchronize_diff_views(left: QPlainTextEdit, right: QPlainTextEdit) -> None:
-        syncing = False
-
-        def sync(target, value: int) -> None:
-            nonlocal syncing
-            if syncing:
-                return
-            syncing = True
-            target.setValue(value)
-            syncing = False
-
-        left.verticalScrollBar().valueChanged.connect(
-            lambda value: sync(right.verticalScrollBar(), value)
-        )
-        right.verticalScrollBar().valueChanged.connect(
-            lambda value: sync(left.verticalScrollBar(), value)
-        )
-        left.horizontalScrollBar().valueChanged.connect(
-            lambda value: sync(right.horizontalScrollBar(), value)
-        )
-        right.horizontalScrollBar().valueChanged.connect(
-            lambda value: sync(left.horizontalScrollBar(), value)
-        )
 
     def _edit_header(self) -> None:
         source = self.state.source_path
         if self.is_busy() or source is None:
             self._log("ERROR: load a data header before editing.")
             return
+        package_mode = self._package is not None
         text = self.header_text_input.text().strip()
-        header_path = Path(text).absolute() if text else None
-        if header_path is None:
+        header_path = Path(text).absolute() if text and not package_mode else None
+        if header_path is None and not package_mode:
             artifacts = associated_header_artifacts(source, str(self.state.header.get("username", "")))
             if artifacts:
                 header_path = Path(artifacts["header_text"]["current"]).absolute()
         try:
-            dialog = HeaderEditorDialog(self.state.header, source, header_path, self)
+            dialog = HeaderEditorDialog(
+                self.state.header, source, header_path, self, package_mode=package_mode)
         except ValueError as exc:
             QMessageBox.warning(self, "Edit Data Header", str(exc))
             return
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result_edit is not None:
             edit = dialog.result_edit
+            if package_mode:
+                self.process(header=edit.payload)
+                return
             self._prepare_header_change(
                 edit.payload, edit.save_header_text, edit.align_names,
                 header_path=edit.header_path if edit.save_header_text else None,
@@ -1035,6 +905,10 @@ class AnalyzePage(QWidget):
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             self._log(f"ERROR: could not read header text: {exc}")
             QMessageBox.warning(self, "Use Header Text", str(exc))
+            return
+        if self._package is not None:
+            if self._confirm("Use Header Text", "Replace the packaged data header and update the results?"):
+                self.process(header=payload)
             return
         self._prepare_header_change(payload, False, False, read_only_header=True, header_snapshot=before)
 
@@ -1093,9 +967,7 @@ class AnalyzePage(QWidget):
     def _header_change_finished(self, result: object) -> None:
         if not isinstance(result, HeaderChangeResult):
             raise TypeError("Header operation returned an invalid result.")
-        self.state.clear()
-        self._reactor = None
-        self._condense_signature = None
+        self._reset_loaded()
         self.source_input.setText(str(result.selected_path))
         if result.header_path is not None:
             self.header_text_input.setText(str(result.header_path))
@@ -1103,14 +975,16 @@ class AnalyzePage(QWidget):
         self._reload_after_work = True
 
     def _header_change_failed(self, message: str) -> None:
-        self.state.clear()
-        self._reactor = None
-        self._condense_signature = None
+        self._reset_loaded()
         self.header_status.setText("Header operation failed; review the report and reload the affected file.")
         QMessageBox.critical(self, "Header Change Failed", message)
 
+    # -- processing ----------------------------------------------------------
+
     def _inputs(self) -> AnalysisInputs:
         source = self._temperature_source()
+        ise = self.ise_file.text().strip()
+        attach_zones, plot_zones = self._zone_selection()
         return AnalysisInputs(
             valve_names=tuple((number, field.text()) for number, field in self._valve_fields.items()),
             xlim=self.xlim.text(),
@@ -1122,125 +996,132 @@ class AnalyzePage(QWidget):
             shift=self.shift.text(),
             wait_time=self.wait.text(),
             leakrate_phase_reduction=self.leakrate_reduction.text(),
-            write_condensed_json=self.write_condensed.isChecked(),
-            add_temperature=self.add_temperature.isChecked(),
-            add_ise=self.add_ise.isChecked(),
+            write_condensed_json=True,
+            add_temperature=source is not None,
+            add_ise=bool(ise),
             temperature_source=source,
             temperature_directory=self.temperature_directory.text(),
             temperature_files=tuple(part.strip() for part in self.temperature_files.text().split(";") if part.strip()),
             temperature_source_mode="file" if self.temperature_mode.currentIndex() == 1 else "directory",
-            selected_temperature_zones=tuple(zone for zone, check in self._temperature_checks.items() if check.isChecked()),
+            selected_temperature_zones=attach_zones,
             temperature_sample_interval_s=self.temperature_interval.text(),
-            plot_temperature_zones=(
-                tuple(zone for zone, check in self._plot_checks.items() if check.isChecked())
-                if self._plot_checks else None
-            ),
-            ise_file_path=self.ise_file.text(),
+            plot_temperature_zones=plot_zones,
+            ise_file_path=ise,
             ise_valve=self.ise_valve.text(),
             ise_first_cycle=self.ise_first_cycle.text(),
             thickness_blank_rows=self.blank_rows.text(),
             fps=self.fps.text(),
         )
 
-    def _existing_output_paths(self, output: Path) -> list[Path]:
-        source = self.state.source_path
-        assert source is not None
-        if not output.is_dir():
-            return []
-        stem = source.stem.removesuffix("_condensed")
-        candidates = list(output.glob("cycle_*.png"))
-        candidates.extend(output / f"{stem}{suffix}" for suffix in ("_exposure.csv", "_thickness.csv", "_animation.gif"))
-        return sorted(path.absolute() for path in candidates if path.is_file() or path.is_symlink())
-
-    def _unsafe_output_aliases(self, action: str, snapshot: ProcessingSnapshot, output: Path) -> list[str]:
-        if action not in {"generate_outputs", "run_all"}:
-            return []
-        source = self.state.source_path
-        assert source is not None
-        protected = [("selected input", source)]
-        if self.state.pipeline is not None and self.state.pipeline.working_path is not None:
-            protected.append(("working file", self.state.pipeline.working_path))
-        if snapshot.write_condensed_json:
-            protected.append(("condensed file", source if self.state.input_is_condensed else condensed_path(source)))
-        for label, text in (
-            ("header text", self.header_text_input.text()),
-            ("iSE input", snapshot.ise_file_path),
-        ):
-            if text.strip():
-                protected.append((label, Path(text.strip())))
-        temperature = snapshot.temperature_source
-        if isinstance(temperature, str):
-            protected.append(("temperature input", Path(temperature)))
-        elif temperature is not None:
-            protected.extend(("temperature input", Path(path)) for path in temperature)
-
-        aliases = []
-        for candidate in self._existing_output_paths(output):
-            if not candidate.is_file():
-                continue
-            for label, path in protected:
-                if path.is_file() and candidate.samefile(path):
-                    aliases.append(f"{candidate} aliases {label}: {path}")
-        return aliases
-
-    def _run_action(self, action: str) -> None:
-        source = self.state.source_path
-        if self.is_busy() or source is None or self._reactor is None or not self.state.sequences:
-            self._log("ERROR: load a header before processing.")
-            return
-        output_text = self.output_input.text().strip()
-        if not output_text:
-            self._log("ERROR: choose an output directory.")
-            return
-        output = Path(output_text).resolve()
+    def _snapshot(self, header: dict | None = None) -> tuple[AnalysisInputs, ProcessingSnapshot]:
         inputs = self._inputs()
-        if action == "attach_ise":
-            inputs = replace(inputs, add_ise=True)
+        details = (header or self.state.header).get("experimentalDetails", "")
+        return inputs, build_processing_snapshot(inputs, details)
+
+    def _build_request(self, header: dict | None = None) -> tuple[ProcessingSnapshot, AnalysisRequest]:
+        root = self._package_dir()
+        if root is None:
+            raise ValueError("Choose a package folder.")
+        inputs, snapshot = self._snapshot(header)
+        form = settings_after_processing(
+            {"last_valve_names": {}}, inputs, self._reactor or "", snapshot)["last_processing_settings"]
+        for key in ("temperature_directory", "temperature_file", "temperature_source_mode",
+                    "write_condensed_json", "add_temperature"):
+            form.pop(key, None)
+        form["ise_first_cycle"] = inputs.ise_first_cycle.strip()
+        form["plot_zones"] = None if inputs.plot_temperature_zones is None else list(inputs.plot_temperature_zones)
+        if header is None and self._rebuild_from_source:
+            header = self.state.header
+        options = snapshot.to_options()
+        request = AnalysisRequest(
+            package_dir=root,
+            options=options,
+            form=form,
+            reactor=self._reactor or "",
+            source=None if self._package is not None else self.state.source_path,
+            temperature_source=options.temperature_source,
+            ise_path=snapshot.ise_file_path,
+            include_cold=self.cold_storage.isChecked(),
+            header=header,
+        )
+        return snapshot, request
+
+    def process(self, *, header: dict | None = None, rebuild: bool = False) -> None:
+        """Create the package, or update whatever changed in the open one."""
+        if self.is_busy() or self.state.source_path is None or not (self.state.sequences or header):
+            self._log("ERROR: open data with a usable header before processing.")
+            return
+        new_run = self._package is None
+        if new_run and (self._reactor is None or self._settings_error):
+            self._log("ERROR: settings could not be loaded; repair the configuration before processing."
+                      if self._settings_error else "ERROR: load a header before processing.")
+            return
         try:
-            snapshot = build_processing_snapshot(inputs, self.state.header.get("experimentalDetails", ""))
-            will_attach_temperature = (
-                action == "attach_temperature"
-                or (action == "run_all" and self.run_all_temperature.isChecked())
-            )
-            if (
-                will_attach_temperature
-                and snapshot.add_temperature
-                and snapshot.temperature_source
-                and self._detected_source != snapshot.temperature_source
-            ):
-                raise ValueError("Detect temperature zones for the selected source before processing.")
-        except ValueError as exc:
+            if header is not None:
+                sequences_for(header)
+            snapshot, request = self._build_request(header)
+        except (OSError, ValueError, PackageError) as exc:
             self._log(f"ERROR: {exc}")
             return
-        signature = (snapshot.wait_time, snapshot.write_condensed_json, snapshot.xlim, snapshot.ylim)
-        pipeline = self.state.pipeline
-        if action not in {"condense", "run_all"}:
-            if pipeline is None or pipeline.stage == "none":
-                self._log("ERROR: run Condense before this stage.")
+        request.rebuild = rebuild
+        root = request.package_dir
+        if new_run and is_package_path(root) and not self._rebuild_from_source:
+            choice = self._ask_existing_package(root)
+            if choice == "open":
+                self._open_package(root)
+            if choice != "rebuild":
                 return
-            if self._condense_signature != signature:
-                self._log("ERROR: wait time, limits, or condensed-output setting changed; run Condense again.")
+            self._rebuild_from_source = True
+            request.header = self.state.header
+
+        if is_package_path(root):
+            try:
+                package = AnalysisPackage.open(root)
+                if new_run or rebuild:
+                    edited = package.edited_results()
+                else:
+                    plan = plan_update(package, request)
+                    if plan["blocked"]:
+                        self._log(f"ERROR: {plan['blocked']}")
+                        return
+                    if plan["label"] == "Up to date" and header is None:
+                        self._log("Everything is already up to date.")
+                        return
+                    edited = plan["edited"]
+            except (OSError, ValueError, PackageError) as exc:
+                self._log(f"ERROR: {exc}")
                 return
-        try:
-            aliases = self._unsafe_output_aliases(action, snapshot, output)
-        except OSError as exc:
-            self._log(f"ERROR: could not check output file aliases: {exc}")
+            if edited:
+                if not self._confirm(
+                    "Overwrite edited results?",
+                    "These results were edited by hand and will be overwritten:\n" + "\n".join(edited[:10]),
+                ):
+                    self._log("Cancelled; no files were changed.")
+                    return
+                request.overwrite_edited = True
+
+        if new_run and not self._save_run_settings(snapshot):
             return
-        if aliases:
-            self._log("ERROR: output files alias protected inputs; choose another output directory:\n" + "\n".join(aliases))
-            return
-        if self._settings_error:
-            self._log("ERROR: settings could not be loaded; repair the configuration before processing.")
-            return
+
+        def operation(progress, log):
+            summary = run_analysis(request, progress, log)
+            return summary, self._read_package(Path(summary["package"]))
+
+        self.state.last_result = None
+        self._log(f"Processing: {self.state.source_path}")
+        self._start_worker(OperationWorker("Process", operation), self._processed)
+
+    def _save_run_settings(self, snapshot: ProcessingSnapshot) -> bool:
+        """Remember a new run's choices as defaults for the next one."""
+        inputs = self._inputs()
+        source = self.state.source_path
         try:
             updated = settings_after_processing(self.settings, inputs, self._reactor, snapshot)
             save_settings_state(self.settings_path, updated)
         except (OSError, TypeError, ValueError) as exc:
             self._log(f"ERROR saving processing settings: {exc}")
-            return
+            return False
         self.settings = updated
-        if action == "attach_ise":
-            self.add_ise.setChecked(True)
         self.state.settings_changed.emit(copy.deepcopy(updated), "analyze")
         try:
             append_valve_name_log(
@@ -1249,88 +1130,66 @@ class AnalyzePage(QWidget):
             )
         except (OSError, TypeError, ValueError) as exc:
             self._log(f"WARNING: could not append valve-name log: {exc}")
-        pipeline = self._pipeline_for_snapshot(snapshot, output)
-        if action in {"condense", "run_all"}:
-            pipeline.cleanup()
-            pipeline.working_path = None
-            pipeline.working_is_temp = False
-            pipeline.cycle_points = {}
-            pipeline.stage = "none"
-            self._condense_signature = None
-        self._pending_signature = signature
-        self._action = action
-        self.state.last_result = None
-        self._log(f"Starting {action.replace('_', ' ')}: {source}")
-        self._start_worker(
-            PipelineWorker(
-                pipeline, action,
-                attach_temperature=self.run_all_temperature.isChecked(),
-                attach_ise=self.add_ise.isChecked(),
-            ),
-            self._pipeline_finished,
-        )
+        return True
 
-    def _pipeline_for_snapshot(self, snapshot: ProcessingSnapshot, output: Path) -> ReactorPipeline:
-        source = self.state.source_path
-        assert source is not None
-        details = copy.deepcopy(parse_experimental_details(self.state.header.get("experimentalDetails", "")))
+    def _processed(self, result: object) -> None:
+        summary, info = result
+        self._apply_package(info)
+        self.state.last_result = {**(self.state.last_result or {}), **summary}
+        message = f"Package saved: {summary['package']}"
+        if summary["failed"]:
+            message += " (some files could not be replaced; close them and update again)"
+        self._log(message)
+        self.state.changed.emit()
 
-        def sequence_note(key: str, phased: dict) -> str | None:
-            return sequence_note_text(key, phased, details)
-
-        pipeline = self.state.pipeline
-        if pipeline is None:
-            pipeline = ReactorPipeline(
-                source, str(output), self.state.sequences, snapshot.to_options(), sequence_note_fn=sequence_note
-            )
-            self.state.pipeline = pipeline
-        else:
-            pipeline.options = snapshot.to_options()
-            pipeline.out_dir = str(output)
-            pipeline.update_recipe(self.state.sequences)
-            pipeline.update_sequence_note_fn(sequence_note)
-        self.state.output_dir = output
-        return pipeline
+    # -- previews ------------------------------------------------------------
 
     def start_preview(self, cycle: int, handler: Callable[[object], None]) -> None:
         if self.is_busy() or self.state.source_path is None or not self.state.sequences:
             self._log("ERROR: load a header and wait for processing to finish before previewing.")
             return
-        if self._settings_error:
-            self._log("ERROR: settings could not be loaded; repair the configuration before previewing.")
-            return
-        output_text = self.output_input.text().strip()
-        if not output_text:
-            self._log("ERROR: choose an output directory before previewing.")
+        if self.state.output_dir is None:
+            self._log("ERROR: choose a package folder before previewing.")
             return
         try:
-            snapshot = build_processing_snapshot(self._inputs(), self.state.header.get("experimentalDetails", ""))
+            _inputs, snapshot = self._snapshot()
         except ValueError as exc:
             self._log(f"ERROR: {exc}")
             return
-        signature = (snapshot.wait_time, snapshot.write_condensed_json, snapshot.xlim, snapshot.ylim)
+        options = snapshot.to_options()
+        output = str(self.state.output_dir)
+        package = self._package
         pipeline = self.state.pipeline
-        if pipeline is not None and pipeline.stage != "none" and self._condense_signature != signature:
-            self._log("ERROR: wait time, limits, or condensed-output setting changed; run Condense again.")
-            return
-        pipeline = self._pipeline_for_snapshot(snapshot, Path(output_text).resolve())
+        key = None
+        if package is not None:
+            key = (repr(options), package.manifest.get("updated"))
+            if key != self._preview_key:
+                pipeline = None
+        else:
+            details = copy.deepcopy(parse_experimental_details(self.state.header.get("experimentalDetails", "")))
+            pipeline = ReactorPipeline(
+                self.state.source_path, output, self.state.sequences, options,
+                sequence_note_fn=lambda name, phased: sequence_note_text(name, phased, details),
+            )
 
         def preview(progress, log):
-            return pipeline.preview_cycle(cycle, progress_cb=progress, log_cb=log)
+            active = pipeline or preview_pipeline(package, options, output)
+            return active, active.preview_cycle(cycle, progress_cb=progress, log_cb=log)
 
-        self._start_worker(OperationWorker(f"Preview cycle {cycle}", preview), handler)
+        def previewed(result: object) -> None:
+            active, figure = result
+            if self.state.pipeline is not None and self.state.pipeline is not active:
+                self.state.pipeline.cleanup()
+            self.state.pipeline = active
+            self._preview_key = key
+            handler(figure)
+
+        self._start_worker(OperationWorker(f"Preview cycle {cycle}", preview), previewed)
 
     def generate_outputs(self) -> None:
-        self._run_action("generate_outputs")
+        self.process()
 
-    def _pipeline_finished(self, result: object) -> None:
-        if self._action in {"condense", "run_all"}:
-            self._condense_signature = self._pending_signature
-        if isinstance(result, dict):
-            self.state.last_result = result
-        self._log(f"{self._action.replace('_', ' ').title()} completed.")
-        self.state.changed.emit()
-        self._refresh_paths()
+    # -- worker --------------------------------------------------------------
 
     def _start_worker(
         self,
@@ -1407,11 +1266,12 @@ class AnalyzePage(QWidget):
             widget.setEnabled(was_enabled)
         self._disabled_during_work = []
         self._refresh_buttons()
-        self._refresh_paths()
+        self._update_plan()
         self.state.set_busy(False)
         if self._reload_after_work:
             self._reload_after_work = False
             self._load_header()
 
     def cleanup(self) -> None:
+        self._plan_timer.stop()
         self.state.clear()

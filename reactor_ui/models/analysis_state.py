@@ -19,6 +19,7 @@ class AnalysisState(QObject):
         super().__init__(parent)
         self.source_path: Path | None = None
         self.output_dir: Path | None = None
+        self.package_dir: Path | None = None
         self.header: dict = {}
         self.sequences: dict = {}
         self.pipeline: ReactorPipeline | None = None
@@ -36,6 +37,7 @@ class AnalysisState(QObject):
             self.pipeline.cleanup()
         self.source_path = None
         self.output_dir = None
+        self.package_dir = None
         self.header = {}
         self.sequences = {}
         self.pipeline = None

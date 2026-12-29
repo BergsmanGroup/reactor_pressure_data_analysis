@@ -67,7 +67,7 @@ class SettingsHelpTests(unittest.TestCase):
     def test_round_trip_updates_analyze_and_retains_existing_options(self):
         self.settings.text_fields["fps"].setText("8")
         self.settings.text_fields["grid_x_spacing"].setText("2.5")
-        self.settings.boolean_fields["write_condensed_json"].setChecked(False)
+        self.settings.boolean_fields["grid_x"].setChecked(False)
         self.settings.reactors.setPlainText("InSituReactor\nHTReactor\nNewReactor")
         model = self.settings.valve_model
         for column, value in enumerate(("NewReactor", "7", "Precursor")):
@@ -77,11 +77,11 @@ class SettingsHelpTests(unittest.TestCase):
         saved = load_settings_state(self.local, self.default, create_local=False)
         self.assertEqual(saved["last_processing_settings"]["fps"], "8")
         self.assertEqual(saved["last_processing_settings"]["grid_x_spacing"], "2.5")
-        self.assertFalse(saved["last_processing_settings"]["write_condensed_json"])
+        self.assertFalse(saved["last_processing_settings"]["grid_x"])
         self.assertEqual(saved["last_valve_names"]["NewReactor"]["7"], "Precursor")
         self.assertIn("NewReactor", saved["reactors"])
         self.assertEqual(self.analyze.fps.text(), "8")
-        self.assertFalse(self.analyze.write_condensed.isChecked())
+        self.assertFalse(self.analyze.grid_x.isChecked())
         self.assertIn("NewReactor", self.analyze.settings["reactors"])
 
     def test_loaded_header_takes_precedence_after_settings_are_saved(self):
@@ -141,7 +141,7 @@ class SettingsHelpTests(unittest.TestCase):
         self.settings._load()
         before = self.local.read_bytes()
         bad = copy.deepcopy(self.defaults)
-        bad["last_processing_settings"]["write_condensed_json"] = "not a boolean"
+        bad["last_processing_settings"]["grid_x"] = "not a boolean"
         self.default.write_text(json.dumps(bad), encoding="utf-8")
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             self.settings._reset()

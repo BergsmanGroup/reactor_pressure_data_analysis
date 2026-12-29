@@ -51,8 +51,6 @@ _TEXT_SETTINGS = (
 _BOOLEAN_SETTINGS = (
     ("grid_x", "X gridlines", True),
     ("grid_y", "Y gridlines", True),
-    ("write_condensed_json", "Write condensed data JSON", True),
-    ("add_temperature", "Add temperature data", True),
 )
 
 

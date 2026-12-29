@@ -37,6 +37,7 @@ from data_parser import (
     _temperature_record,
     _temperature_source_paths,
     collect_temperature_by_cycle,
+    detect_temperature_zones_fast,
     is_condensed_file,
     load_service_config_data,
     read_header,
@@ -127,6 +128,11 @@ def zone_names_in_data(path: str | Path) -> dict:
             if names:
                 return {str(key): value for key, value in names.items()}
     return {}
+
+
+def data_zones(path: str | Path) -> list[str]:
+    """Temperature zones present in condensed data."""
+    return temperature_zones([(0, bucket) for bucket in collect_temperature_by_cycle(path).values()])
 
 
 def _first_timestamp(path: Path) -> float | None:
@@ -428,7 +434,10 @@ class _Run:
             "zones_selected": _selected(options),
             "interval": options.temperature_sample_interval_s,
             "rows": rows,
+            "zones": data_zones(self.pipeline.working_path),
         }
+        detected = detect_temperature_zones_fast([str(path) for path, _ in files])[0]
+        updated["available_zones"] = sorted(set(detected) | set(updated["zones"]))
         if self.request.include_cold:
             number = 1
             while (self.root / "cold" / f"temperature_{number}.zip").exists():
@@ -467,6 +476,7 @@ class _Run:
             )
         entry["zones_selected"] = _selected(self.pipeline.options)
         entry["interval"] = self.pipeline.options.temperature_sample_interval_s
+        entry["zones"] = data_zones(self.pipeline.working_path)
         self.package.manifest["inputs"]["temperature"] = entry
 
     # -- iSE ---------------------------------------------------------------
@@ -564,10 +574,8 @@ class _Run:
             self.warn("The raw log has no temperature data; add the temperature logs again.")
             entry = manifest["inputs"]["temperature"] = {"status": "none"}
         if source is not None and is_condensed_file(source) and self.is_new:
-            if collect_temperature_by_cycle(data):
-                zones = temperature_zones(
-                    [(0, bucket) for bucket in collect_temperature_by_cycle(data).values()]
-                )
+            zones = data_zones(data)
+            if zones:
                 manifest["inputs"]["temperature"] = {
                     "status": "in data", "id": manifest["run"].get("data_id"), "zones": zones,
                 }

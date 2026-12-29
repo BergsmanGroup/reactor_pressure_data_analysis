@@ -81,7 +81,7 @@ class ProcessingSnapshot:
             add_temperature=self.add_temperature,
             add_ise=self.add_ise,
             temperature_source=source,
-            selected_temperature_zones=list(self.selected_temperature_zones),
+            selected_temperature_zones=list(self.selected_temperature_zones) or None,
             temperature_sample_interval_s=self.temperature_sample_interval_s,
             plot_temperature_zones=(
                 list(self.plot_temperature_zones) if self.plot_temperature_zones is not None else None
