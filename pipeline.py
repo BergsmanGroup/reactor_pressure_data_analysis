@@ -39,10 +39,15 @@ Stages
 
 ``run_all()`` chains 1 -> 2 -> 3 (if enabled) -> 4 (if enabled) -> 6 for
 one-click processing.
+
+``compute_cycle_metrics()`` is a render-free side path (after Stage 1) that
+returns the per-cycle exposure, leak-rate, temperature and raw iSE inputs
+consumed by ``advanced_analysis``.
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import statistics
@@ -81,6 +86,7 @@ from plot_utils import (
 from ise_utils import (
     save_ise_thickness_csv,
     parse_ise_thickness,
+    parse_ise_readings,
     map_ise_thickness_to_cycles,
 )
 
@@ -749,24 +755,7 @@ class ReactorPipeline:
         if self.options.leakrate_phase_reduction > 0:
             log(f"  LeakRate phase reduction: {self.options.leakrate_phase_reduction:.3f} s on each side")
         temperature_by_cycle, zone_names, thickness_by_cycle = self._load_cycle_annotations(log_cb=log)
-        exposure_rows = compute_exposure_table(
-            cycles_sorted, self.cycle_points, self.cycle_start_map,
-            self.phased_seq, self.cyc_seq_map, assign_phase,
-            leakrate_phase_reduction=self.options.leakrate_phase_reduction,
-        )
-        cycle_zero = min(cycles_sorted) if cycles_sorted else 0
-        for row in exposure_rows:
-            cycle = row["cycle number"] + cycle_zero
-            for zone, bucket in temperature_by_cycle.get(cycle, {}).items():
-                prefix = f"zone_{zone}"
-                temps = bucket.get("temps", [])
-                row[f"{prefix}_temperature_mean_c"] = (
-                    round(statistics.fmean(temps), 3) if temps else None
-                )
-                row[f"{prefix}_temperature_stdev_c"] = (
-                    round(statistics.pstdev(temps), 3) if len(temps) > 1 else 0.0
-                )
-                row[f"{prefix}_temperature_setpoint_c"] = bucket.get("setpoint")
+        exposure_rows = self._compute_exposure_rows(cycles_sorted, temperature_by_cycle)
         self.exposure_rows = exposure_rows
         csv_path = os.path.join(self.out_dir, f"{self.filename}_exposure.csv")
         self._save(
@@ -851,6 +840,89 @@ class ReactorPipeline:
             "thickness_csv": thickness_path,
             "animation": anim_path,
             "cycle_summaries": len(self.cycle_summaries or []),
+        }
+
+    def _compute_exposure_rows(self, cycles_sorted: list, temperature_by_cycle: dict) -> list[dict]:
+        """Per-cycle exposure/leak-rate rows with per-zone temperature columns."""
+        exposure_rows = compute_exposure_table(
+            cycles_sorted, self.cycle_points, self.cycle_start_map,
+            self.phased_seq, self.cyc_seq_map, assign_phase,
+            leakrate_phase_reduction=self.options.leakrate_phase_reduction,
+        )
+        cycle_zero = min(cycles_sorted) if cycles_sorted else 0
+        for row in exposure_rows:
+            cycle = row["cycle number"] + cycle_zero
+            for zone, bucket in temperature_by_cycle.get(cycle, {}).items():
+                prefix = f"zone_{zone}"
+                temps = bucket.get("temps", [])
+                row[f"{prefix}_temperature_mean_c"] = (
+                    round(statistics.fmean(temps), 3) if temps else None
+                )
+                row[f"{prefix}_temperature_stdev_c"] = (
+                    round(statistics.pstdev(temps), 3) if len(temps) > 1 else 0.0
+                )
+                row[f"{prefix}_temperature_setpoint_c"] = bucket.get("setpoint")
+        return exposure_rows
+
+    def compute_cycle_metrics(
+        self,
+        progress_cb: Callable[[float], None] | None = None,
+        log_cb=None,
+    ) -> dict:
+        """
+        Compute the per-cycle inputs for the Advanced Analysis page without
+        rendering PNGs or the animation.
+
+        The iSE readings are re-read and re-aligned from the current options on
+        every call (so an edited *iSE first cycle* takes effect), but
+        ``self.ise_thickness_by_cycle`` is left untouched so the normal outputs
+        keep honouring the *Attach iSE* choice.
+        """
+        log = log_cb or _noop_log
+        if not self.cycle_points:
+            raise RuntimeError("Run the Condense step before computing advanced metrics.")
+
+        self.label_phases(log_cb=log)
+        if progress_cb:
+            progress_cb(10)
+        temperature_by_cycle, zone_names, _thickness = self._load_cycle_annotations(log_cb=log)
+        if progress_cb:
+            progress_cb(25)
+
+        cycles_sorted = sorted(self.cycle_points.keys())
+        log("Computing phase exposures and leak rates...")
+        exposure_rows = self._compute_exposure_rows(cycles_sorted, temperature_by_cycle)
+        self.exposure_rows = exposure_rows
+        if progress_cb:
+            progress_cb(85)
+
+        ise_readings: list[tuple[float | None, float]] = []
+        ise_path = (self.options.ise_file_path or "").strip()
+        if ise_path and Path(ise_path).is_file():
+            ise_readings = parse_ise_readings(ise_path)
+            log(f"  Read {len(ise_readings):,} iSE readings from {Path(ise_path).name}")
+        elif ise_path:
+            log(f"  WARNING: iSE file not found: {ise_path}")
+        else:
+            log("  No iSE file selected; thickness metrics will be empty.")
+
+        if progress_cb:
+            progress_cb(100)
+        return {
+            "stem": self.filename,
+            "seq_dict": copy.deepcopy(self.seq_dict),
+            "phased_seq": copy.deepcopy(self.phased_seq),
+            "cyc_seq_map": dict(self.cyc_seq_map),
+            "cycles": cycles_sorted,
+            "cycle_start_map": dict(self.cycle_start_map),
+            "exposure_rows": exposure_rows,
+            "temperature_by_cycle": temperature_by_cycle,
+            "zone_names": dict(zone_names),
+            "ise_valve": self._resolved_ise_valve(),
+            "ise_first_cycle": float(self.options.ise_first_cycle),
+            "ise_readings": ise_readings,
+            "ise_file_path": ise_path,
+            "valve_names": dict(self.options.valve_names),
         }
 
     def _load_cycle_annotations(

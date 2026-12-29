@@ -43,6 +43,15 @@ def _to_numeric_tokens(parts: list[str]) -> list[float]:
 
 def parse_ise_thickness(ise_csv_path: str | Path) -> list[float]:
     """Return thickness values parsed from an iSE CSV export."""
+    return [thickness for _time, thickness in parse_ise_readings(ise_csv_path)]
+
+
+def parse_ise_readings(ise_csv_path: str | Path) -> list[tuple[float | None, float]]:
+    """Return ``(time_min, thickness)`` pairs parsed from an iSE CSV export.
+
+    ``time_min`` is ``None`` when the export has no recognizable time column.
+    The thickness values are exactly those returned by ``parse_ise_thickness``.
+    """
     path = Path(ise_csv_path)
     if path.suffix.casefold() in {".xlsx", ".xls"}:
         return []
@@ -53,9 +62,10 @@ def parse_ise_thickness(ise_csv_path: str | Path) -> list[float]:
     if not lines:
         return []
 
-    thickness_vals: list[float] = []
+    readings: list[tuple[float | None, float]] = []
     header_index = None
     thickness_index = None
+    time_index = None
     for index, raw in enumerate(lines[:5]):
         try:
             row = next(csv.reader([raw]))
@@ -67,9 +77,15 @@ def parse_ise_thickness(ise_csv_path: str | Path) -> list[float]:
                 thickness_index = column
                 break
         if thickness_index is not None:
+            time_index = next(
+                (column for column, value in enumerate(row) if value.strip().casefold().startswith("time")),
+                None,
+            )
             break
 
     start_index = header_index + 1 if header_index is not None else min(2, len(lines))
+    # Tab-delimited exports put "Time (min.)<TAB>Thickness" in a quoted header cell.
+    fallback_has_time = any("time" in line.casefold() for line in lines[:start_index])
     for raw in lines[start_index:]:
         line = raw.strip()
         if not line:
@@ -88,14 +104,25 @@ def parse_ise_thickness(ise_csv_path: str | Path) -> list[float]:
             except ValueError:
                 continue
             if math.isfinite(value):
-                thickness_vals.append(value)
+                readings.append((_optional_time(parts, time_index), value))
             continue
 
         nums = _to_numeric_tokens(parts)
         if len(nums) >= 2 and math.isfinite(nums[1]):
-            thickness_vals.append(nums[1])
+            time_value = nums[0] if fallback_has_time and math.isfinite(nums[0]) else None
+            readings.append((time_value, nums[1]))
 
-    return thickness_vals
+    return readings
+
+
+def _optional_time(parts: list[str], time_index: int | None) -> float | None:
+    if time_index is None or time_index >= len(parts):
+        return None
+    try:
+        value = float(parts[time_index].strip().strip('"'))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
 
 
 def map_ise_thickness_to_cycles(
