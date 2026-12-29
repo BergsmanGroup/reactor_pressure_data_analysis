@@ -272,7 +272,7 @@ Reads iSE data, auto-detects quoted tab-delimited format, and returns the thickn
 Writes the thickness values to a single-column CSV, inserting `blank_rows` empty rows between each value (used for aligning with manual measurement logs).
 
 **`gate_windows(cycles, cycle_start_map, phased_seq, cyc_seq_map, valve, shift)`**  
-Returns the time window of every step of the iSE valve. The alignment dialog (`reactor_ui\dialogs\ise_align_dialog.py`) places readings on these windows, in the same order processing assigns them.
+Returns the time window of every step of the iSE valve. For the alignment dialog, `ise_recipe_rows` in `pipeline.py` instead expands the planned recipe without reading the pressure data. The dialog lists valve rows with cycle and sequence information and shifts readings alongside them, in the same order processing assigns them; planned cycles can extend beyond an interrupted run.
 
 ---
 

@@ -160,7 +160,7 @@ class AnalyzePageTests(unittest.TestCase):
             return QDialog.DialogCode.Accepted
 
         def later(dialog):
-            dialog._step(1)
+            dialog.start_box.setValue(dialog.start_box.value() + 1)
             return QDialog.DialogCode.Accepted
 
         self.load()
@@ -180,6 +180,58 @@ class AnalyzePageTests(unittest.TestCase):
         self.assertTrue((self.output / "inputs" / "ise_pasted.csv").is_file())
         self.assertEqual(self.page.process_button.text(), "Up to date")
         self.assertNotIn("pasted", self.page.ise_status.text())
+
+    def test_alignment_table_shifts_readings_and_shows_sequence_cycles(self):
+        rows = [
+            (2, 0), (2, 1),
+            (3, 0), (4, 0),
+        ]
+        cycle_map = {1: "seq1", 2: "seq1", 3: "seq2", 4: "seq2"}
+        dialog = IseAlignDialog(rows, cycle_map, [5.1, 5.2, 5.3], 2.5, "Valve7")
+        self.addCleanup(dialog.close)
+
+        def row(index):
+            return [dialog.table.item(index, col).text()
+                    if dialog.table.item(index, col) else ""
+                    for col in range(4)]
+
+        self.assertEqual(row(0), ["2", "seq1", "2", ""])
+        self.assertEqual(row(1), ["2", "seq1", "2", "5.1"])
+        self.assertEqual(row(2), ["3", "seq2", "1", "5.2"])
+        self.assertEqual(row(3), ["4", "seq2", "2", "5.3"])
+        self.assertEqual(dialog.first_cycle(), 2.5)
+
+        dialog.start_box.setValue(4)
+        self.assertEqual(row(2)[3], "")
+        self.assertEqual(row(3)[3], "5.1")
+        self.assertEqual(row(4)[3], "5.2")
+        self.assertEqual(row(5)[3], "5.3")
+        self.assertIn("2 beyond", dialog.summary.text())
+        self.assertEqual(dialog.first_cycle(), 4.0)
+
+        dialog.start_box.setValue(1)
+        self.assertEqual(dialog.table.rowCount(), 4)
+        self.assertEqual([row(i)[3] for i in range(4)], ["5.1", "5.2", "5.3", ""])
+        dialog.align_end()
+        self.assertEqual(dialog.first_cycle(), 2.5)
+
+    def test_alignment_uses_recipe_without_reading_run_data(self):
+        self.load()
+        self.page._set_pasted_ise(None, [1.5, 2.5])
+        self.state.sequences["seq1"]["cycles"] = 4
+        seen = []
+
+        def inspect(dialog):
+            seen.extend(dialog.rows)
+            dialog.start_box.setValue(4)
+            return QDialog.DialogCode.Accepted
+
+        with patch("pipeline.stream_pressure", side_effect=AssertionError("run data read")):
+            with patch.object(IseAlignDialog, "exec", inspect):
+                self.page.align_ise_button.click()
+        self.assertEqual(seen, [(1, 0), (2, 0), (3, 0), (4, 0)])
+        self.assertEqual(self.page.ise_first_cycle.text(), "4.0")
+        self.assertFalse(self.page.is_busy())
 
     def test_cancel_button_stops_processing(self):
         def wait_for_cancel(request, progress, log, cancel):

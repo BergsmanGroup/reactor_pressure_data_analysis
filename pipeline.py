@@ -230,13 +230,34 @@ def ise_gate_windows(
     seq_dict: dict,
     options: ProcessingOptions,
     progress_cb: Callable[[float], None] | None = None,
-) -> list[tuple[int, int, float, float]]:
-    """Time windows of the iSE valve steps in a run, for aligning iSE readings."""
+) -> tuple[list[tuple[int, int, float, float]], dict[int, str]]:
+    """Return iSE valve windows and the complete cycle-to-sequence map."""
     pipeline = ReactorPipeline(data_path, "", seq_dict, options)
     points, starts = stream_pressure(
         data_path, wait_time=options.wait_time, progress_cb=_pct_adapter(progress_cb))
     phased, cycle_map = pipeline._build_phase_structure(options.shift)
-    return gate_windows(points, starts, phased, cycle_map, pipeline._resolved_ise_valve(), options.shift)
+    return (
+        gate_windows(points, starts, phased, cycle_map, pipeline._resolved_ise_valve(), options.shift),
+        cycle_map,
+    )
+
+
+def ise_recipe_rows(
+    seq_dict: dict, options: ProcessingOptions,
+) -> tuple[list[tuple[int, int]], dict[int, str]]:
+    """Return planned iSE valve occurrences and the recipe's cycle map."""
+    pipeline = ReactorPipeline("", "", seq_dict, options)
+    sequences = apply_valve_names(seq_dict, options.valve_names)
+    cycle_map = make_cycle_seq_map(sequences)
+    valve = pipeline._resolved_ise_valve()
+    rows = []
+    for cycle, sequence in cycle_map.items():
+        instance = 0
+        for number, _timing in sequences[sequence].get("valve_rows", []):
+            if str(number) == valve:
+                rows.append((cycle, instance))
+                instance += 1
+    return rows, cycle_map
 
 
 class ReactorPipeline:

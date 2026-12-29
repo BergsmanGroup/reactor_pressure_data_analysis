@@ -31,10 +31,10 @@ The Analyze page is read top to bottom:
 2. **Optional data:** choose temperature logs and/or an iSE thickness CSV,
    or use **Paste Data...** to paste the iSE output (time and thickness; blank
    columns and rows are ignored). Both may be left empty. **Align iSE Data...**
-   shows the readings over the gate-valve steps and sets the first cycle, for
-   runs where the iSE was started late. A regular recipe can fit equally well
-   a whole cycle earlier or later, so check the chosen cycle against what you
-   know about the run.
+   lists gate-valve rows beside the readings. Change the first-reading position
+   spinner to shift the readings and set the first cycle for a late iSE start.
+   The table shows planned cycles, including any not reached in an interrupted
+   run. Check the chosen cycle against what you know about the run.
 3. **Options:** plot and analysis settings (collapsed by default).
 4. **Process.** The button says what it will do, for example
    *Add iSE and update* or *Up to date*. **Cancel** stops at the next step: an

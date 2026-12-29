@@ -26,8 +26,8 @@ from data_parser import (
     load_temperature_data,
     temperature_zones,
 )
-from ise_utils import format_ise_csv, parse_ise_thickness, read_ise_series
-from pipeline import ise_gate_windows
+from ise_utils import format_ise_csv, parse_ise_thickness
+from pipeline import ise_recipe_rows
 from reactor_ui.dialogs.ise_align_dialog import IseAlignDialog
 from reactor_ui.dialogs.ise_paste_dialog import IsePasteDialog
 from reactor_ui.theme import COLORS
@@ -234,7 +234,7 @@ class DataStepMixin:
             return
         try:
             _inputs, snapshot = self._snapshot()
-            times, values = read_ise_series(path) if path else (None, [])
+            values = parse_ise_thickness(path) if path else []
         except (OSError, ValueError) as exc:
             self._log(f"ERROR: {exc}")
             return
@@ -242,24 +242,15 @@ class DataStepMixin:
             self._log("ERROR: provide an iSE file or paste iSE data with thickness values first.")
             return
         options = snapshot.to_options()
-        data = package.data_path if package is not None else self.state.source_path
-        sequences = self.state.sequences
+        rows, cycle_map = ise_recipe_rows(self.state.sequences, options)
+        if not rows:
+            self._log(f"ERROR: the recipe has no {options.ise_valve} steps to align with.")
+            return
+        self._show_alignment(rows, cycle_map, values, options)
 
-        def operation(progress, log):
-            log("Reading run timing for iSE alignment...")
-            return ise_gate_windows(data, sequences, options, progress)
-
-        def ready(windows: object) -> None:
-            if not windows:
-                self._log(f"ERROR: the recipe has no {options.ise_valve} steps to align with.")
-                return
-            self._after_work = lambda: self._show_alignment(windows, times, values, options)
-
-        self._start_worker(OperationWorker("Prepare iSE alignment", operation), ready)
-
-    def _show_alignment(self, windows, times, values, options) -> None:
+    def _show_alignment(self, rows, cycle_map, values, options) -> None:
         dialog = IseAlignDialog(
-            windows, times, values, options.ise_first_cycle, options.ise_valve, self)
+            rows, cycle_map, values, options.ise_first_cycle, options.ise_valve, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.ise_first_cycle.setText(f"{dialog.first_cycle():.1f}")
             self._schedule_plan()
