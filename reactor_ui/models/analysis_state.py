@@ -24,6 +24,7 @@ class AnalysisState(QObject):
         self.pipeline: ReactorPipeline | None = None
         self.input_is_condensed = False
         self.last_result: dict | None = None
+        self.advanced_result: object | None = None
         self.busy = False
 
     def set_busy(self, busy: bool) -> None:
@@ -41,4 +42,5 @@ class AnalysisState(QObject):
         self.pipeline = None
         self.input_is_condensed = False
         self.last_result = None
+        self.advanced_result = None
         self.changed.emit()
