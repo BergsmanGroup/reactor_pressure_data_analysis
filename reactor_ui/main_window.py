@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from reactor_ui.pages.recipe_editor_page import RecipeEditorPage
 from reactor_ui.pages.analyze_page import AnalyzePage
 from reactor_ui.pages.plots_page import PlotsPage
+from reactor_ui.pages.figures_page import FiguresPage
 from reactor_ui.pages.settings_page import SettingsPage
 from reactor_ui.pages.help_page import HelpPage
 from reactor_ui.models.analysis_state import AnalysisState
@@ -32,6 +33,7 @@ PAGES: Sequence[tuple[str, str]] = (
     ("analyze", "Analyze"),
     ("recipe_editor", "Recipe Editor"),
     ("plots", "Plots & Animation"),
+    ("figures", "Figures"),
     ("settings", "Settings"),
     ("help", "Help"),
 )
@@ -91,6 +93,9 @@ class MainWindow(QMainWindow):
             elif page_id == "plots":
                 self.plots_page = PlotsPage(self.analysis_state, self.analyze_page, self.page_stack)
                 page = self.plots_page
+            elif page_id == "figures":
+                self.figures_page = FiguresPage(self.analysis_state, self.page_stack)
+                page = self.figures_page
             elif page_id == "settings":
                 self.settings_page = SettingsPage(
                     self.analysis_state, self.analyze_page.settings_path, self.analyze_page.default_settings_path, self.page_stack

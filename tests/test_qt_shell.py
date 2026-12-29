@@ -55,16 +55,17 @@ class QtShellTests(unittest.TestCase):
         self.assertEqual(self.window.minimumSize().width(), 760)
         self.assertIsInstance(self.window.navigation_rail, QFrame)
         self.assertIsInstance(self.window.page_stack, QStackedWidget)
-        self.assertEqual(self.window.page_stack.count(), 5)
+        self.assertEqual(self.window.page_stack.count(), 6)
         self.assertEqual(self.window.page_button("analyze").text(), "Analyze")
         self.assertEqual(self.window.page_button("recipe_editor").text(), "Recipe Editor")
         self.assertEqual(self.window.page_button("plots").text(), "Plots && Animation")
+        self.assertEqual(self.window.page_button("figures").text(), "Figures")
         self.assertEqual(self.window.page_button("settings").text(), "Settings")
         self.assertEqual(self.window.page_button("help").text(), "Help")
         self.assertTrue(self.window.page_button("analyze").isChecked())
 
     def test_navigation_switches_pages_and_marks_active_button(self):
-        for page_id in ("recipe_editor", "plots", "settings", "help", "analyze"):
+        for page_id in ("recipe_editor", "plots", "figures", "settings", "help", "analyze"):
             with self.subTest(page=page_id):
                 button = self.window.page_button(page_id)
                 button.click()
@@ -73,7 +74,7 @@ class QtShellTests(unittest.TestCase):
                 self.assertTrue(button.isChecked())
 
     def test_keyboard_navigation_and_accessible_names(self):
-        for page_id in ("recipe_editor", "plots", "settings", "help", "analyze"):
+        for page_id in ("recipe_editor", "plots", "figures", "settings", "help", "analyze"):
             button = self.window.page_button(page_id)
             self.assertTrue(button.accessibleName())
             button.setFocus()

@@ -42,6 +42,26 @@ The Analyze page is read top to bottom:
    final save has started it is finished.
 5. **Results:** open the folder, preview cycles, or export a zip.
 
+### Sequence analysis and figures
+
+After processing, open **Figures** to see a sequence-level table. It includes
+recipe timing columns and means, sample standard deviations and counts for
+available cycle CSV measurements. The skip field excludes that many initial
+cycles in every sequence (default 1). Thickness is calculated from consecutive
+iSE readings within the same sequence: an interval is assigned only when
+exactly one precursor was dosed between its gate-valve measurements. Missing
+or ambiguous measurements are omitted; cycle thickness uses consecutive
+complete cycles. Skipped readings are not used as baselines.
+
+Choose X and Y columns and add one or more curves, then edit the figure, axis
+and legend text. Each curve can be limited to selected sequences with the
+**Sequences** field: use 1-based table row numbers, ranges such as `2-4`, or
+exact sequence names, separated by commas; leave it blank to use every
+sequence. Drag the dividers between the table, curve editor and plot to resize
+those panels. Save a named figure to the package to reopen it later; its
+curves recalculate against the current sequence table. Export the table as CSV
+or the figure as an image. Saved figures are included in package zip exports.
+
 The results form an **analysis package**, by default `<run>_analysis` beside
 the data file:
 

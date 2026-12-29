@@ -201,6 +201,24 @@ Setting the `cancel` event passed to `run_analysis` raises `OperationCancelled` 
 
 A package folder holds `manifest.json` (options, inputs, per-result checksums and fingerprints, history), `data\` (condensed data), `inputs\` (iSE CSV), `results\`, and `cold\` (compressed raw data, header text and temperature logs). Stored paths are relative, so the folder can be moved. `export_zip` writes a results-only or complete zip; `import_zip` rejects unsafe paths.
 
+### 3.2.2 Sequence analysis and Figures
+
+`sequence_analysis.py` builds one row per planned sequence from cycle summaries,
+recipe timings and the cycle exposure CSV. Numeric exposure and temperature
+columns include means, sample standard deviations and counts. The configurable
+initial-cycle skip defaults to one. Within a sequence, iSE thickness is treated
+as cumulative: differences between successive readings are attributed to a
+precursor only when exactly one precursor was dosed in the interval. Missing
+or ambiguous intervals are omitted, and skipped cycles cannot supply a
+baseline. Full-cycle growth uses the last gate reading of consecutive complete
+cycles.
+
+The Figures page displays and exports the table, plots multiple selected
+columns, and saves named figure definitions in `results/saved_figures.json`.
+Definitions contain column choices, labels and the skip count rather than
+pickled figures; reopening redraws them using current package results. The
+definitions are included in both package zip export modes.
+
 ---
 
 ### 3.3 `sequence_utils.py`

@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
 from _helpers import REPO_ROOT, sha256_file
 from _synthetic_run import write_synthetic_run
 from analysis_metadata import parse_experimental_details, sequence_note_text
-from analysis_package import AnalysisPackage
+from analysis_package import AnalysisPackage, export_zip
 from analysis_workflow import run_analysis
 from data_parser import read_header
 from pipeline import ReactorPipeline
@@ -31,6 +31,7 @@ from reactor_ui.dialogs.ise_align_dialog import IseAlignDialog
 from reactor_ui.dialogs.ise_paste_dialog import IsePasteDialog
 from reactor_ui.models.analysis_state import AnalysisState
 from reactor_ui.pages.analyze_page import AnalyzePage
+from reactor_ui.pages.figures_page import FiguresPage
 
 ISE_EXAMPLE = REPO_ROOT / "Example_iSE_data.csv"
 
@@ -152,6 +153,65 @@ class AnalyzePageTests(unittest.TestCase):
         self.assertFalse(self.page.process_button.isEnabled())
         self.assertTrue(self.page.export_button.isEnabled())
         self.assertIn("2 cycle plots", self.page.results_label.text())
+
+    def test_figures_save_reopen_and_export_with_package(self):
+        self.load()
+        self.process()
+        figures = FiguresPage(self.state)
+        self.addCleanup(figures.close)
+        figures.reload()
+        self.assertTrue(figures.rows, figures.status.text())
+        self.assertIn("TestValve Dose (s)", figures.rows[0])
+        self.assertGreaterEqual(
+            figures.x.view().minimumWidth(),
+            max(figures.x.fontMetrics().horizontalAdvance(figures.x.itemText(i))
+                for i in range(figures.x.count())),
+        )
+        figures.x.setCurrentText("TestValve Dose (s)")
+        figures.y.setCurrentText("TestValve Purge (s)")
+        figures.curve_label.setText("Test curve")
+        figures.add_curve()
+        figures.curve_label.setText("Second curve")
+        figures.add_curve()
+        figures.curve_sequences.setText("nope")
+        figures.add_curve()
+        self.assertEqual(len(figures.curves), 2)
+        self.assertIn("Invalid sequence filter", figures.status.text())
+        figures.curve_label.setText("First sequence only")
+        figures.curve_sequences.setText("1")
+        figures.add_curve()
+        self.assertEqual(len(figures.figure.axes[0].lines[2].get_xdata()), 1)
+        self.assertEqual(figures.splitter.count(), 3)
+        self.assertFalse(figures.splitter.childrenCollapsible())
+        figures.title.setText("Title")
+        figures.xlabel.setText("Dose")
+        figures.ylabel.setText("Purge")
+        figures.legend_title.setText("Legend")
+        with patch("reactor_ui.pages.figures_page.QInputDialog.getText",
+                   return_value=("My figure", True)):
+            figures.save_figure()
+        self.assertTrue((self.output / "results" / "saved_figures.json").is_file())
+        restored = FiguresPage(self.state)
+        self.addCleanup(restored.close)
+        restored.reload()
+        restored.open_figure()
+        self.assertEqual(restored.title.text(), "Title")
+        self.assertEqual(restored.legend_title.text(), "Legend")
+        self.assertEqual(restored.curves[0]["label"], "Test curve")
+        self.assertEqual(restored.curves[1]["label"], "Second curve")
+        self.assertEqual(restored.curves[2]["sequences"], "1")
+        self.assertEqual(len(restored.figure.axes[0].lines[2].get_xdata()), 1)
+        restored.rows[0]["TestValve Purge (s)"] = 123
+        restored.draw()
+        self.assertEqual(restored.figure.axes[0].lines[0].get_ydata()[0], 123)
+        with patch("reactor_ui.pages.figures_page.QFileDialog.getSaveFileName",
+                   return_value=(str(self.root / "figure.png"), "PNG (*.png)")):
+            restored.export_figure()
+        self.assertTrue((self.root / "figure.png").is_file())
+        archive = export_zip(self.output, self.root / "export.zip", False)
+        import zipfile
+        with zipfile.ZipFile(archive) as zipped:
+            self.assertTrue(any(name.endswith("/results/saved_figures.json") for name in zipped.namelist()))
 
     def test_pasted_ise_data_is_aligned_processed_and_kept_in_the_package(self):
         def paste(dialog):
