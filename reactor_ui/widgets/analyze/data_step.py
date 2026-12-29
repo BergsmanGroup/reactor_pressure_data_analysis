@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tempfile
 
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QGridLayout,
@@ -24,7 +26,10 @@ from data_parser import (
     load_temperature_data,
     temperature_zones,
 )
-from ise_utils import parse_ise_thickness
+from ise_utils import format_ise_csv, parse_ise_thickness, read_ise_series
+from pipeline import ise_gate_windows
+from reactor_ui.dialogs.ise_align_dialog import IseAlignDialog
+from reactor_ui.dialogs.ise_paste_dialog import IsePasteDialog
 from reactor_ui.theme import COLORS
 from reactor_ui.widgets.analyze.common import button_row, clear_layout, path_row
 from reactor_ui.widgets.card import Card
@@ -100,6 +105,12 @@ class DataStepMixin:
         ise_row, self.ise_file = path_row(card, "Browse...", self._browse_ise)
         self.ise_file.setAccessibleName("iSE thickness CSV")
         card.add_widget(ise_row)
+        self.paste_ise_button = QPushButton("Paste Data...", card)
+        self.paste_ise_button.clicked.connect(self._paste_ise)
+        self.align_ise_button = QPushButton("Align iSE Data...", card)
+        self.align_ise_button.setToolTip("Line readings up with the gate-valve steps to set the first cycle.")
+        self.align_ise_button.clicked.connect(self._align_ise)
+        card.add_widget(button_row(card, self.paste_ise_button, self.align_ise_button))
         self.ise_options = QWidget(card)
         ise_layout = QGridLayout(self.ise_options)
         ise_layout.setContentsMargins(0, 0, 0, 0)
@@ -152,14 +163,15 @@ class DataStepMixin:
         self._set_status(self.temperature_status, text)
 
         ise = package.input("ise") if package else {}
-        ise_text = self.ise_file.text().strip()
+        ise_text = self._ise_source()
         if ise_text:
             path = Path(ise_text)
             if not path.is_file():
                 text = "Missing file"
             else:
                 try:
-                    text = f"Ready ({len(parse_ise_thickness(path))} readings)"
+                    pasted = ", pasted" if path == self._ise_pasted else ""
+                    text = f"Ready ({len(parse_ise_thickness(path))} readings{pasted})"
                 except (OSError, ValueError) as exc:
                     text = f"Could not be read: {exc}"
         elif ise.get("status") == "attached":
@@ -167,7 +179,91 @@ class DataStepMixin:
         else:
             text = "Not provided"
         self._set_status(self.ise_status, text)
-        self.ise_options.setVisible(bool(ise_text) or ise.get("status") == "attached")
+        has_ise = bool(ise_text) or ise.get("status") == "attached"
+        self.ise_options.setVisible(has_ise)
+        self.align_ise_button.setVisible(has_ise)
+
+    def _ise_source(self) -> str:
+        """The iSE file to add: the chosen path, or the stored pasted data."""
+        return self.ise_file.text().strip() or str(self._ise_pasted or "")
+
+    def _set_pasted_ise(self, times: list[float] | None, values: list[float]) -> None:
+        if not values:
+            self._ise_pasted = None
+            self.ise_file.setPlaceholderText("")
+        else:
+            if self._ise_temp is None:
+                self._ise_temp = tempfile.TemporaryDirectory(prefix="ise_pasted_")
+            path = Path(self._ise_temp.name) / "ise_pasted.csv"
+            path.write_text(format_ise_csv(times, values), encoding="utf-8")
+            self.ise_file.clear()
+            self._ise_pasted = path
+            self.ise_file.setPlaceholderText(f"Pasted data ({len(values)} readings)")
+        self._refresh_buttons()
+
+    def _clear_ise(self) -> None:
+        self.ise_file.clear()
+        self._set_pasted_ise(None, [])
+
+    def _ise_file_edited(self, text: str) -> None:
+        if text.strip() and self._ise_pasted is not None:
+            self._set_pasted_ise(None, [])
+        else:
+            self._refresh_buttons()
+
+    def _paste_ise(self) -> None:
+        current = ""
+        if self._ise_pasted is not None:
+            current = self._ise_pasted.read_text(encoding="utf-8")
+        dialog = IsePasteDialog(current, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            times, values = dialog.readings()
+            if values:
+                self._set_pasted_ise(times, values)
+                self._log(f"Using {len(values)} pasted iSE readings.")
+            elif self._ise_pasted is not None:
+                self._set_pasted_ise(None, [])
+
+    def _align_ise(self) -> None:
+        package = self._package
+        path = self._ise_source()
+        if not path and package is not None and package.input("ise").get("status") == "attached":
+            path = str(package.ise_path() or "")
+        if self.is_busy() or self.state.source_path is None or not self.state.sequences:
+            self._log("ERROR: open data with a usable header before aligning iSE data.")
+            return
+        try:
+            _inputs, snapshot = self._snapshot()
+            times, values = read_ise_series(path) if path else (None, [])
+        except (OSError, ValueError) as exc:
+            self._log(f"ERROR: {exc}")
+            return
+        if not values:
+            self._log("ERROR: provide an iSE file or paste iSE data with thickness values first.")
+            return
+        options = snapshot.to_options()
+        data = package.data_path if package is not None else self.state.source_path
+        sequences = self.state.sequences
+
+        def operation(progress, log):
+            log("Reading run timing for iSE alignment...")
+            return ise_gate_windows(data, sequences, options, progress)
+
+        def ready(windows: object) -> None:
+            if not windows:
+                self._log(f"ERROR: the recipe has no {options.ise_valve} steps to align with.")
+                return
+            self._after_work = lambda: self._show_alignment(windows, times, values, options)
+
+        self._start_worker(OperationWorker("Prepare iSE alignment", operation), ready)
+
+    def _show_alignment(self, windows, times, values, options) -> None:
+        dialog = IseAlignDialog(
+            windows, times, values, options.ise_first_cycle, options.ise_valve, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.ise_first_cycle.setText(f"{dialog.first_cycle():.1f}")
+            self._schedule_plan()
+            self._log(f"iSE first cycle set to {dialog.first_cycle():g}.")
 
     def _browse_ise(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select iSE Data", "", "CSV files (*.csv);;All files (*)")

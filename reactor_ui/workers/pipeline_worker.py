@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from analysis_workflow import OperationCancelled
 from pipeline import ReactorPipeline
 
 
@@ -14,16 +16,27 @@ class OperationWorker(QObject):
     log = Signal(str)
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
     done = Signal()
 
     def __init__(
         self,
         label: str,
         operation: Callable[[Callable[[float], None], Callable[[str], None]], object],
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self.label = label
         self._operation = operation
+        self.cancel_event = cancel_event  # set only for operations that check it
+
+    def cancel(self) -> None:
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
 
     def _progress(self, percent: float) -> None:
         self.progress.emit(max(0, min(100, round(percent))), self.label)
@@ -32,6 +45,8 @@ class OperationWorker(QObject):
     def run(self) -> None:
         try:
             result = self._operation(self._progress, self.log.emit)
+        except OperationCancelled:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(f"{self.label}: {type(exc).__name__}: {exc}")
         else:

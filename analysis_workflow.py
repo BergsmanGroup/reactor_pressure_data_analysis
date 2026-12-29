@@ -51,6 +51,10 @@ _CONFIG_SUFFIX = "_service_config_log.jsonl"
 _WINDOW_MARGIN_S = 600.0
 
 
+class OperationCancelled(BaseException):
+    """The user cancelled a run. Not an ``Exception``, so error handlers pass it on."""
+
+
 @dataclass
 class AnalysisRequest:
     package_dir: Path
@@ -60,6 +64,7 @@ class AnalysisRequest:
     source: Path | None = None            # log to (re)build from
     temperature_source: str | list[str] | None = None  # temperature logs to add
     ise_path: str = ""                    # iSE export to add
+    ise_pasted: bool = False              # ise_path holds pasted data, not a user file
     include_cold: bool = True
     header: dict | None = None            # corrected header
     rebuild: bool = False
@@ -296,15 +301,30 @@ def plan_update(package: AnalysisPackage, request: AnalysisRequest) -> dict:
 
 
 class _Run:
-    def __init__(self, request: AnalysisRequest, progress, log) -> None:
+    def __init__(self, request: AnalysisRequest, progress, log, cancel=None) -> None:
         self.request = request
-        self.progress = progress
-        self.log = log
+        self._progress = progress
+        self._log = log
+        self.cancel = cancel
         self.root = Path(request.package_dir).resolve()
         self.warnings: list[str] = []
         self.failed: list[str] = []
         self.superseded: list[Path] = []
         self.pending_moves: list[tuple[Path, Path]] = []
+
+    def checkpoint(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            raise OperationCancelled()
+
+    # Every progress or log message is also a chance to stop.
+    def progress(self, percent: float) -> None:
+        self.checkpoint()
+        if self._progress:
+            self._progress(percent)
+
+    def log(self, message: str) -> None:
+        self.checkpoint()
+        self._log(message)
 
     def warn(self, message: str) -> None:
         self.warnings.append(message)
@@ -502,7 +522,8 @@ class _Run:
                     self.superseded.append(current)
                 package.manifest["inputs"]["ise"] = {
                     "status": "attached", "location": location, "sha256": digest,
-                    "original_path": str(source.resolve()), "size": source.stat().st_size,
+                    "original_path": "" if self.request.ise_pasted else str(source.resolve()),
+                    "size": source.stat().st_size,
                 }
                 self.pending_moves.append((staged, package.resolve(location)))
                 return staged
@@ -636,9 +657,11 @@ class _Run:
             if path.name not in copied:
                 produced[path.name] = _artifact_of(path.name)
 
+        # Last chance to cancel: the package is modified from here on.
+        self.checkpoint()
+        self.cancel = None
         self._commit(data, produced, wanted, fingerprints)
-        if self.progress:
-            self.progress(100)
+        self.progress(100)
         temperature_entry = package.input("temperature")
         return {
             "package": str(self.root),
@@ -721,9 +744,14 @@ def _artifact_of(name: str) -> str:
     return "animation"
 
 
-def run_analysis(request: AnalysisRequest, progress=None, log=None) -> dict:
-    """Create or update the package described by *request*."""
-    return _Run(request, progress, log or _noop).execute()
+def run_analysis(request: AnalysisRequest, progress=None, log=None, cancel=None) -> dict:
+    """
+    Create or update the package described by *request*.
+
+    Setting the *cancel* event raises ``OperationCancelled`` at the next step,
+    leaving any existing package unchanged.
+    """
+    return _Run(request, progress, log or _noop, cancel).execute()
 
 
 def preview_pipeline(package: AnalysisPackage, options: ProcessingOptions, out_dir: str) -> ReactorPipeline:

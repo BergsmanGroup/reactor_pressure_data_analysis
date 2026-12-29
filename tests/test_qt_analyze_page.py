@@ -17,15 +17,18 @@ import matplotlib
 matplotlib.use("Agg")
 
 from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
 
 from _helpers import REPO_ROOT, sha256_file
 from _synthetic_run import write_synthetic_run
 from analysis_metadata import parse_experimental_details, sequence_note_text
 from analysis_package import AnalysisPackage
+from analysis_workflow import run_analysis
 from data_parser import read_header
 from pipeline import ReactorPipeline
 from reactor_ui.adapters.analysis_controller import build_processing_snapshot
+from reactor_ui.dialogs.ise_align_dialog import IseAlignDialog
+from reactor_ui.dialogs.ise_paste_dialog import IsePasteDialog
 from reactor_ui.models.analysis_state import AnalysisState
 from reactor_ui.pages.analyze_page import AnalyzePage
 
@@ -149,6 +152,53 @@ class AnalyzePageTests(unittest.TestCase):
         self.assertFalse(self.page.process_button.isEnabled())
         self.assertTrue(self.page.export_button.isEnabled())
         self.assertIn("2 cycle plots", self.page.results_label.text())
+
+    def test_pasted_ise_data_is_aligned_processed_and_kept_in_the_package(self):
+        def paste(dialog):
+            dialog.editor.setPlainText(
+                "Parameters vs. Time\nTime (min.)\tThickness # 2\n1.0\t5.5\t\n\t\t\n")
+            return QDialog.DialogCode.Accepted
+
+        def later(dialog):
+            dialog._step(1)
+            return QDialog.DialogCode.Accepted
+
+        self.load()
+        with patch.object(IsePasteDialog, "exec", paste):
+            self.page.paste_ise_button.click()
+        self.assertEqual(self.page.ise_file.text(), "")
+        self.assertIn("1 readings, pasted", self.page.ise_status.text())
+        with patch.object(IseAlignDialog, "exec", later):
+            self.page.align_ise_button.click()
+            self.wait()
+            self.app.processEvents()
+        self.assertEqual(self.page.ise_first_cycle.text(), "2.0", self.page.log_box.toPlainText())
+
+        self.process()
+        entry = self.page._package.input("ise")
+        self.assertEqual((entry["status"], entry["count"], entry["original_path"]), ("attached", 1, ""))
+        self.assertTrue((self.output / "inputs" / "ise_pasted.csv").is_file())
+        self.assertEqual(self.page.process_button.text(), "Up to date")
+        self.assertNotIn("pasted", self.page.ise_status.text())
+
+    def test_cancel_button_stops_processing(self):
+        def wait_for_cancel(request, progress, log, cancel):
+            cancel.wait(30)
+            return run_analysis(request, progress, log, cancel)
+
+        self.load()
+        self.assertFalse(self.page.cancel_button.isEnabled())
+        with patch("reactor_ui.pages.analyze_page.run_analysis", wait_for_cancel):
+            self.page._update_plan()
+            self.page.process_button.click()
+            self.assertTrue(self.page.cancel_button.isEnabled())
+            self.page.cancel_button.click()
+            self.wait()
+        self.assertEqual(self.page.progress_label.text(), "Cancelled")
+        self.assertIn("no package was created", self.page.log_box.toPlainText())
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.page.cancel_button.isEnabled())
+        self.assertTrue(self.page.process_button.isEnabled())
 
     def test_temperature_and_ise_match_direct_pipeline(self):
         self.load()

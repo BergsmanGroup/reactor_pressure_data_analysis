@@ -82,6 +82,7 @@ from ise_utils import (
     save_ise_thickness_csv,
     parse_ise_thickness,
     map_ise_thickness_to_cycles,
+    gate_windows,
 )
 
 
@@ -222,6 +223,20 @@ def _noop_log(_msg: str) -> None:
 
 def _default_save(save_fn, _path: str, _label: str):
     return save_fn()
+
+
+def ise_gate_windows(
+    data_path: str | Path,
+    seq_dict: dict,
+    options: ProcessingOptions,
+    progress_cb: Callable[[float], None] | None = None,
+) -> list[tuple[int, int, float, float]]:
+    """Time windows of the iSE valve steps in a run, for aligning iSE readings."""
+    pipeline = ReactorPipeline(data_path, "", seq_dict, options)
+    points, starts = stream_pressure(
+        data_path, wait_time=options.wait_time, progress_cb=_pct_adapter(progress_cb))
+    phased, cycle_map = pipeline._build_phase_structure(options.shift)
+    return gate_windows(points, starts, phased, cycle_map, pipeline._resolved_ise_valve(), options.shift)
 
 
 class ReactorPipeline:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -117,6 +118,10 @@ class AnalyzePage(DataStepMixin, QWidget):
         self._disabled_during_work: list[tuple[QWidget, bool]] = []
         self._result_handler: Callable[[object], None] | None = None
         self._failure_handler: Callable[[str], None] | None = None
+        self._cancel_handler: Callable[[], None] | None = None
+        self._after_work: Callable[[], None] | None = None
+        self._ise_pasted: Path | None = None
+        self._ise_temp = None
         self._reload_after_work = False
         self._reactor: str | None = None
         self._package: AnalysisPackage | None = None
@@ -165,7 +170,7 @@ class AnalyzePage(DataStepMixin, QWidget):
         self.temperature_directory.textChanged.connect(self._temperature_source_changed)
         self.temperature_files.textChanged.connect(self._temperature_source_changed)
         self.temperature_mode.currentIndexChanged.connect(self._temperature_source_changed)
-        self.ise_file.textChanged.connect(self._refresh_buttons)
+        self.ise_file.textChanged.connect(self._ise_file_edited)
         for field in (self.xlim, self.ylim, self.shift, self.wait, self.fps, self.leakrate_reduction,
                       self.blank_rows, self.grid_x_spacing, self.grid_y_spacing,
                       self.temperature_interval, self.ise_valve, self.ise_first_cycle):
@@ -316,12 +321,16 @@ class AnalyzePage(DataStepMixin, QWidget):
         card = Card("4 · Process", parent, accent="success")
         self.process_button = self._button(card, "Process", self.process)
         self.process_button.setObjectName("primaryButton")
+        self.cancel_button = QPushButton("Cancel", card)
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setToolTip("Stop processing; the package is left as it was.")
+        self.cancel_button.clicked.connect(self._cancel_processing)
         self.more_button = QPushButton("More", card)
         menu = QMenu(self.more_button)
         self.rebuild_action = menu.addAction("Rebuild all from raw data")
         self.rebuild_action.triggered.connect(lambda _=False: self.process(rebuild=True))
         self.more_button.setMenu(menu)
-        card.add_widget(button_row(card, self.process_button, self.more_button))
+        card.add_widget(button_row(card, self.process_button, self.cancel_button, self.more_button))
         self.plan_label = QLabel(card)
         self.plan_label.setObjectName("mutedText")
         self.plan_label.setWordWrap(True)
@@ -459,7 +468,7 @@ class AnalyzePage(DataStepMixin, QWidget):
         self.output_input.setReadOnly(False)
         if was_package:
             self.output_input.clear()
-            self.ise_file.clear()
+            self._clear_ise()
             self.cold_storage.setChecked(True)
             self._restore_settings()
         self._populate_valves({})
@@ -516,6 +525,8 @@ class AnalyzePage(DataStepMixin, QWidget):
         self.source_input.setEnabled(not busy)
         self.output_input.setEnabled(not busy)
         self._refresh_data_status()
+        self.align_ise_button.setEnabled(
+            not busy and loaded and bool(self.state.sequences))
         self._schedule_plan()
 
     def _schedule_plan(self, *_args) -> None:
@@ -672,7 +683,7 @@ class AnalyzePage(DataStepMixin, QWidget):
             self.state.input_is_condensed = condensed
             self._reactor = reactor
             self._output_changed()
-            self.ise_file.clear()
+            self._clear_ise()
             details = parse_experimental_details(header.get("experimentalDetails", ""))
             self._populate_valves(details)
             self._apply_header_wait(details)
@@ -739,7 +750,7 @@ class AnalyzePage(DataStepMixin, QWidget):
         self.cold_storage.setChecked(manifest["inputs"].get("raw", {}).get("status") != "referenced")
         self.temperature_directory.clear()
         self.temperature_files.clear()
-        self.ise_file.clear()
+        self._clear_ise()
         self._temperature_source_changed()
         details = parse_experimental_details(header.get("experimentalDetails", ""))
         self._populate_valves(details, manifest["valve_names"])
@@ -983,7 +994,7 @@ class AnalyzePage(DataStepMixin, QWidget):
 
     def _inputs(self) -> AnalysisInputs:
         source = self._temperature_source()
-        ise = self.ise_file.text().strip()
+        ise = self._ise_source()
         attach_zones, plot_zones = self._zone_selection()
         return AnalysisInputs(
             valve_names=tuple((number, field.text()) for number, field in self._valve_fields.items()),
@@ -1041,6 +1052,7 @@ class AnalyzePage(DataStepMixin, QWidget):
             source=None if self._package is not None else self.state.source_path,
             temperature_source=options.temperature_source,
             ise_path=snapshot.ise_file_path,
+            ise_pasted=self._ise_pasted is not None and snapshot.ise_file_path == str(self._ise_pasted),
             include_cold=self.cold_storage.isChecked(),
             header=header,
         )
@@ -1103,13 +1115,34 @@ class AnalyzePage(DataStepMixin, QWidget):
         if new_run and not self._save_run_settings(snapshot):
             return
 
+        cancel_event = threading.Event()
+
         def operation(progress, log):
-            summary = run_analysis(request, progress, log)
+            summary = run_analysis(request, progress, log, cancel=cancel_event)
             return summary, self._read_package(Path(summary["package"]))
 
+        previous_result = self.state.last_result
         self.state.last_result = None
+
+        def cancelled() -> None:
+            self.state.last_result = previous_result
+            if new_run:
+                self._rebuild_from_source = False
+            self._log("Processing cancelled; " + (
+                "no package was created." if not is_package_path(root)
+                else "the package and its results were not changed."))
+
         self._log(f"Processing: {self.state.source_path}")
-        self._start_worker(OperationWorker("Process", operation), self._processed)
+        self._start_worker(
+            OperationWorker("Process", operation, cancel_event), self._processed, cancel_handler=cancelled)
+
+    def _cancel_processing(self) -> None:
+        if self._worker is None or self._worker.cancel_event is None:
+            return
+        self._worker.cancel()
+        self.cancel_button.setEnabled(False)
+        self.progress_label.setText("Cancelling...")
+        self._log("Cancelling after the current step...")
 
     def _save_run_settings(self, snapshot: ProcessingSnapshot) -> bool:
         """Remember a new run's choices as defaults for the next one."""
@@ -1197,6 +1230,7 @@ class AnalyzePage(DataStepMixin, QWidget):
         handler: Callable[[object], None],
         *,
         failure_handler: Callable[[str], None] | None = None,
+        cancel_handler: Callable[[], None] | None = None,
     ) -> None:
         if self.is_busy():
             self._log("ERROR: another operation is already running.")
@@ -1206,6 +1240,7 @@ class AnalyzePage(DataStepMixin, QWidget):
         self._worker = worker
         self._result_handler = handler
         self._failure_handler = failure_handler
+        self._cancel_handler = cancel_handler
         self.state.set_busy(True)
         self._disabled_during_work = []
         dynamic_containers = (self.valve_widget, self.temperature_zone_widget, self.plot_zone_widget)
@@ -1224,6 +1259,7 @@ class AnalyzePage(DataStepMixin, QWidget):
         worker.log.connect(self._log)
         worker.finished.connect(self._operation_finished)
         worker.failed.connect(self._operation_failed)
+        worker.cancelled.connect(self._operation_cancelled)
         worker.done.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(self._thread_finished)
@@ -1231,16 +1267,28 @@ class AnalyzePage(DataStepMixin, QWidget):
         self.progress.setValue(0)
         self.progress_label.setText(worker.label)
         self._refresh_buttons()
+        self.cancel_button.setEnabled(worker.cancel_event is not None)
         thread.start()
 
     @Slot(int, str)
     def _progress_changed(self, value: int, label: str) -> None:
+        if self._worker is not None and self._worker.cancel_requested:
+            return
         self.progress.setValue(value)
         self.progress_label.setText(f"{label}: {value}%")
+
+    @Slot()
+    def _operation_cancelled(self) -> None:
+        self.progress.setValue(0)
+        self.progress_label.setText("Cancelled")
+        if self._cancel_handler is not None:
+            self._cancel_handler()
 
     @Slot(object)
     def _operation_finished(self, result: object) -> None:
         try:
+            if self._worker is not None and self._worker.cancel_requested:
+                self._log("Cancel came too late: saving had already started, so it was finished.")
             if self._result_handler is not None:
                 self._result_handler(result)
         except Exception as exc:
@@ -1262,12 +1310,17 @@ class AnalyzePage(DataStepMixin, QWidget):
         self._worker = None
         self._result_handler = None
         self._failure_handler = None
+        self._cancel_handler = None
+        self.cancel_button.setEnabled(False)
         for widget, was_enabled in self._disabled_during_work:
             widget.setEnabled(was_enabled)
         self._disabled_during_work = []
         self._refresh_buttons()
         self._update_plan()
         self.state.set_busy(False)
+        if self._after_work is not None:
+            after, self._after_work = self._after_work, None
+            QTimer.singleShot(0, after)
         if self._reload_after_work:
             self._reload_after_work = False
             self._load_header()
@@ -1275,3 +1328,6 @@ class AnalyzePage(DataStepMixin, QWidget):
     def cleanup(self) -> None:
         self._plan_timer.stop()
         self.state.clear()
+        if self._ise_temp is not None:
+            self._ise_temp.cleanup()
+            self._ise_temp = None

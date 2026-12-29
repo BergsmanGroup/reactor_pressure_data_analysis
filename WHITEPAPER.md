@@ -135,7 +135,9 @@ An empty `Cycles` cell appends a valve row to the current sequence.
 
 ### 2.4 iSE Ellipsometer Data (Input)
 
-A two-column CSV (time, thickness) with a two-row text header, optionally using quoted tab-delimited values. The parser extracts the thickness column by index.
+A two-column CSV (time, thickness) with a two-row text header, optionally using quoted tab-delimited values. The parser extracts the thickness column by index. Time is in minutes since the iSE started.
+
+The Analyze page also accepts pasted text (`parse_ise_table`): tab-, comma-, semicolon-, or space-separated time and thickness, or a single thickness column; title, header, blank lines, and trailing blank columns are ignored. Pasted data is saved in the package as `inputs\ise_pasted.csv`.
 
 ---
 
@@ -185,6 +187,8 @@ Aligned iSE values can appear in plot and cycle summaries. `generate_outputs()` 
 ### 3.2.1 `analysis_workflow.py` and `analysis_package.py`
 
 `run_analysis(AnalysisRequest)` creates or updates a package. `plan_update(package, request)` reports which results are out of date, which were edited by hand, and whether a needed input is unavailable. Work is staged in a temporary folder and `manifest.json` is written last, so a failed run does not leave a partial new package. Hand-edited results are only overwritten after confirmation.
+
+Setting the `cancel` event passed to `run_analysis` raises `OperationCancelled` at the next progress or log message. The last check is immediately before the package is modified, so cancelling leaves an existing package unchanged and removes a new one.
 
 A package folder holds `manifest.json` (options, inputs, per-result checksums and fingerprints, history), `data\` (condensed data), `inputs\` (iSE CSV), `results\`, and `cold\` (compressed raw data, header text and temperature logs). Stored paths are relative, so the folder can be moved. `export_zip` writes a results-only or complete zip; `import_zip` rejects unsafe paths.
 
@@ -257,6 +261,9 @@ Reads iSE data, auto-detects quoted tab-delimited format, and returns the thickn
 
 **`save_ise_thickness_csv(ise_csv_path, output_csv_path, blank_rows)`**  
 Writes the thickness values to a single-column CSV, inserting `blank_rows` empty rows between each value (used for aligning with manual measurement logs).
+
+**`gate_windows(cycles, cycle_start_map, phased_seq, cyc_seq_map, valve, shift)`**  
+Returns the time window of every step of the iSE valve. The alignment dialog (`reactor_ui\dialogs\ise_align_dialog.py`) places readings on these windows, in the same order processing assigns them.
 
 ---
 

@@ -98,6 +98,101 @@ def parse_ise_thickness(ise_csv_path: str | Path) -> list[float]:
     return thickness_vals
 
 
+def _finite(token: str) -> float | None:
+    try:
+        value = float(token.strip().strip('"'))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def parse_ise_table(text: str) -> tuple[list[float] | None, list[float]]:
+    """
+    Parse iSE output or spreadsheet cells copied as text.
+
+    Returns ``(times_min, thickness)``. Title, header, and blank lines are
+    skipped, as are trailing blank columns. A single column is read as
+    thickness only, in which case ``times_min`` is ``None``.
+    """
+    times: list[float] = []
+    values: list[float] = []
+    time_column = thickness_column = None
+    for raw in text.lstrip("\ufeff").splitlines():
+        line = raw.strip().strip('"')
+        if not line.strip():
+            continue
+        delimited = any(mark in raw for mark in "\t,;")
+        cells = re.split(r"[\t,;]", raw.strip(' "\r\n')) if delimited else line.split()
+        numbers = [_finite(cell) for cell in cells]
+        if all(number is None for number in numbers):
+            names = [cell.strip().strip('"').casefold() for cell in cells]
+            for index, name in enumerate(names):
+                if name.startswith("thickness"):
+                    thickness_column = index
+                    time_column = next(
+                        (i for i, other in enumerate(names) if other.startswith("time")), None)
+                    break
+            continue
+        if any(number is None and cell.strip(' "') for cell, number in zip(cells, numbers)):
+            continue
+        if thickness_column is not None:
+            time = numbers[time_column] if time_column is not None and time_column < len(numbers) else None
+            value = numbers[thickness_column] if thickness_column < len(numbers) else None
+        else:
+            present = [number for number in numbers if number is not None]
+            time, value = (present[0], present[1]) if len(present) > 1 else (None, present[0])
+        if value is None:
+            continue
+        values.append(value)
+        if time is not None:
+            times.append(time)
+    return (times if values and len(times) == len(values) else None), values
+
+
+def format_ise_csv(times: list[float] | None, values: list[float]) -> str:
+    """CSV text for pasted readings that ``parse_ise_thickness`` reads back."""
+    if times is None:
+        return "Thickness\n" + "".join(f"{value}\n" for value in values)
+    return "Time (min.),Thickness\n" + "".join(
+        f"{time},{value}\n" for time, value in zip(times, values))
+
+
+def read_ise_series(path: str | Path) -> tuple[list[float] | None, list[float]]:
+    """Thickness values as used for processing, with their times when available."""
+    values = parse_ise_thickness(path)
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return None, values
+    times, table_values = parse_ise_table(text)
+    return (times if table_values == values else None), values
+
+
+def gate_windows(
+    cycles,
+    cycle_start_map: dict[int, float],
+    phased_sequences: dict,
+    cycle_sequence_map: dict[int, str],
+    valve: str,
+    shift: float = 0.0,
+) -> list[tuple[int, int, float, float]]:
+    """``(cycle, instance, start_s, end_s)`` for every step of *valve*, in run order."""
+    windows = []
+    for cycle in sorted(cycles):
+        start = cycle_start_map.get(cycle)
+        if start is None:
+            continue
+        rows = phased_sequences.get(cycle_sequence_map.get(cycle), {}).get("valve_rows", [])
+        instance = 0
+        for number, timing in rows:
+            width = sum(float(value) + shift for value in timing if value != 0)
+            if str(number) == str(valve):
+                windows.append((cycle, instance, start, start + width))
+                instance += 1
+            start += width
+    return windows
+
+
 def map_ise_thickness_to_cycles(
     thickness_values: list[float],
     cycles: list[int],

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import threading
 import unittest
 import zipfile
 from dataclasses import replace
@@ -18,7 +19,13 @@ from _helpers import REPO_ROOT  # noqa: F401  (puts the repository on sys.path)
 from _synthetic_run import write_synthetic_run
 
 from analysis_package import AnalysisPackage, PackageError, export_zip, import_zip, sha256_file
-from analysis_workflow import AnalysisRequest, plan_update, preview_pipeline, run_analysis
+from analysis_workflow import (
+    AnalysisRequest,
+    OperationCancelled,
+    plan_update,
+    preview_pipeline,
+    run_analysis,
+)
 from data_parser import collect_temperature_by_cycle, read_header
 from pipeline import ProcessingOptions
 
@@ -55,6 +62,34 @@ class AnalysisWorkflowTests(unittest.TestCase):
             path.name: sha256_file(path)
             for path in sorted((self.root / name / "results").iterdir())
         }
+
+    def test_cancel_leaves_no_new_package_and_an_old_one_unchanged(self) -> None:
+        def cancel_at(message: str, name: str, **changes) -> None:
+            cancel = threading.Event()
+
+            def log(text: str) -> None:
+                if message in text:
+                    cancel.set()
+
+            values = {"package_dir": self.root / name, "options": self.options, "reactor": "Reactor1"}
+            values.update(changes)
+            with self.assertRaises(OperationCancelled):
+                run_analysis(AnalysisRequest(**values), log=log, cancel=cancel)
+
+        def snapshot() -> dict:
+            root = self.root / "package"
+            return {path.relative_to(root).as_posix(): path.is_file() and sha256_file(path)
+                    for path in root.rglob("*")}
+
+        cancel_at("Generating plots", "new", source=self.source)
+        self.assertFalse((self.root / "new").exists())
+
+        self.run_in("package", source=self.source)
+        before = snapshot()
+        for message in ("Generating plots", "Assembling cycle summaries"):
+            cancel_at(message, "package", options=replace(self.options, xlim=5.0),
+                      ise_path=str(self.ise), temperature_source=[str(self.temperature)])
+            self.assertEqual(snapshot(), before)
 
     def test_create_without_optional_data_leaves_source_untouched(self) -> None:
         before = sha256_file(self.source)
