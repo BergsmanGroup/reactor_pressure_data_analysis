@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -47,6 +48,28 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(seq2.leak_valves, ["A"])
         self.assertEqual(seq2.slot_labels, ["Unattributed", "A", "B", "B (2)", "A (2)"])
         self.assertEqual(seq2.data_cycles, [3, 4, 5])
+
+    def test_suggestion_splits_dose_and_purge_series_and_skips_conditioning(self):
+        def recipe(dose, purge):
+            return [("A", (0, 0, 0, dose, 0, 0, purge)), ("GV", GV), ("B", PRECURSOR), ("GV", GV)]
+
+        timings = {2: (1, 5), 3: (2, 5), 4: (4, 5), 5: (2, 10), 6: (2, 20), 7: (2, 40)}
+        phased = {"seq1": {"cycles": 2, "valve_rows": [("Bkg", LEAK)]}}
+        phased.update({f"seq{n}": {"cycles": 3, "valve_rows": recipe(*t)} for n, t in timings.items()})
+        cyc_map = {c: f"seq{(c - 1) // 3 + 1}" for c in range(1, 22)}
+        result = types.SimpleNamespace(
+            layouts=aa.build_sequence_layouts(phased, cyc_map, "GV"), recipe_signature="sig"
+        )
+        annotations = aa.suggest_annotations(result)
+        self.assertFalse(annotations.sequences["seq1"].include)
+        dose = [annotations.sequences[f"seq{n}"] for n in (2, 3, 4)]
+        purge = [annotations.sequences[f"seq{n}"] for n in (5, 6, 7)]
+        self.assertEqual({a.variable for a in dose}, {"A Dose"})
+        self.assertEqual([a.value for a in dose], [1.0, 2.0, 4.0])
+        self.assertEqual({a.variable for a in purge}, {"A Purge"})
+        self.assertEqual([a.value for a in purge], [10.0, 20.0, 40.0])
+        self.assertEqual(annotations.model_for(dose[0].series), aa.FIT_SATURATION)
+        self.assertEqual(annotations.model_for(purge[0].series), aa.FIT_EXP_DECAY)
 
 
 def _reading(cycle, slot, position, thickness, label="A"):
@@ -97,6 +120,14 @@ class GrowthFitTests(unittest.TestCase):
         fit = aa.fit_sequence_growth([_reading(1, 0, 0, 1.0)], ["A"])
         self.assertFalse(fit.ok)
         self.assertIn("2 cycles", fit.status)
+
+    def test_perturbed_end_reading_moves_mean_layer_more_than_regression(self):
+        thickness = [1.0 + 0.1 * c for c in range(12)]
+        thickness[-1] += 0.3
+        readings = [_reading(c, 0, c, t) for c, t in enumerate(thickness)]
+        fit = aa.fit_sequence_growth(readings, ["A"])
+        mean_layer = (thickness[-1] - thickness[0]) / (len(thickness) - 1)
+        self.assertGreater(abs(mean_layer - 0.1), abs(fit.gpc - 0.1))
 
     def test_t_quantile(self):
         self.assertEqual(aa.t_quantile_975(1), 12.706)

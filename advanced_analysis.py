@@ -1385,6 +1385,51 @@ def fit_quality_issues(fits: list[SeriesFit]) -> list[QualityIssue]:
     return issues
 
 
+ANNOTATION_COLUMNS = ("Include", "Series", "Variable", "Value", "Unit", "Fit")
+
+
+def sequence_table(result: AdvancedAnalysisResult, annotations: AnnotationSet) -> tuple[list[str], list[dict]]:
+    """Per-sequence rows: user-editable annotation columns first, then summary metrics."""
+    rows = []
+    for summary in result.summaries:
+        annotation = annotations.sequences.get(summary.key, SequenceAnnotation(include=False))
+        row: dict[str, object] = {
+            "Include": annotation.include,
+            "Series": annotation.series,
+            "Variable": annotation.variable,
+            "Value": annotation.value,
+            "Unit": annotation.unit,
+            "Fit": annotations.model_for(annotation.series) if annotation.series else FIT_NONE,
+        }
+        row.update(summary.values())
+        rows.append(row)
+    return list(ANNOTATION_COLUMNS) + result.summary_columns(), rows
+
+
+def fit_rows(fits: list[SeriesFit]) -> tuple[list[str], list[dict]]:
+    columns = ["Series", "Target", "Model", "Status", "N", "R2", "x_min", "x_max"]
+    rows = []
+    for fit in fits:
+        row: dict[str, object] = {
+            "Series": fit.series,
+            "Target": fit.target,
+            "Model": fit.model,
+            "Status": fit.status,
+            "N": fit.n,
+            "R2": fit.r2,
+            "x_min": fit.x_min,
+            "x_max": fit.x_max,
+        }
+        for name, (value, se) in list(fit.params.items()) + list(fit.derived.items()):
+            row[name] = value
+            row[f"{name}_SE"] = se
+            for column in (name, f"{name}_SE"):
+                if column not in columns:
+                    columns.append(column)
+        rows.append(row)
+    return columns, rows
+
+
 # ---------------------------------------------------------------------------
 #  Persistence
 # ---------------------------------------------------------------------------
