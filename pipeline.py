@@ -658,10 +658,14 @@ class ReactorPipeline:
         log = log_cb or _noop_log
 
         if self.working_path is not None and cycle in self.cycle_points:
+            # Already baseline-subtracted over the whole run; reuse that and
+            # the run-wide axes so the preview matches the saved plot.
             cycle_points = {cycle: self.cycle_points[cycle]}
             cycle_start_map = (
                 {cycle: self.cycle_start_map[cycle]} if cycle in self.cycle_start_map else {}
             )
+            baseline = self.baseline
+            max_ct, max_p = compute_axis_limits(self.cycle_points, self.cycle_start_map)
         else:
             source = self.working_path or self.raw_path
             log(f"Preview: reading cycle {cycle}...")
@@ -671,11 +675,11 @@ class ReactorPipeline:
                 progress_cb=_pct_adapter(progress_cb, 0, 85),
                 target_cycle=cycle,
             )
-        if cycle not in cycle_points:
-            raise ValueError(f"Cycle {cycle} not found in the data.")
+            if cycle not in cycle_points:
+                raise ValueError(f"Cycle {cycle} not found in the data.")
+            cycle_points, baseline = subtract_baseline(cycle_points)
+            max_ct, max_p = compute_axis_limits(cycle_points, cycle_start_map)
 
-        cycle_points, baseline = subtract_baseline(cycle_points)
-        max_ct, max_p = compute_axis_limits(cycle_points, cycle_start_map)
         xlim_val = self.options.xlim if self.options.xlim else max_ct
         ylim_val = self.options.ylim if self.options.ylim else max_p
 

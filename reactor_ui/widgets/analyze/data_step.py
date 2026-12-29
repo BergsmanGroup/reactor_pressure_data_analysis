@@ -64,6 +64,7 @@ class DataStepMixin:
             card, "Choose files...", self._browse_temperature_files)
         self.temperature_files.setAccessibleName("Temperature log files separated by semicolons")
         form.addRow("Log files", self.temperature_files_row)
+        self.temperature_form = form
         card.add_widget(paths)
         self.detect_zones_button = QPushButton("Detect Zones", card)
         self.detect_zones_button.setProperty("actionTone", "success")
@@ -196,8 +197,10 @@ class DataStepMixin:
 
     def _temperature_source_changed(self, *_args) -> None:
         file_mode = self.temperature_mode.currentIndex() == 1
-        self.temperature_directory_row.setVisible(not file_mode)
-        self.temperature_files_row.setVisible(file_mode)
+        for row, visible in ((self.temperature_directory_row, not file_mode),
+                             (self.temperature_files_row, file_mode)):
+            row.setVisible(visible)
+            self.temperature_form.labelForField(row).setVisible(visible)
         self.temperature_directory.setEnabled(not file_mode)
         self.temperature_files.setEnabled(file_mode)
         self._set_temperature_warning(None)

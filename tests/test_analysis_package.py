@@ -175,6 +175,17 @@ class AnalysisWorkflowTests(unittest.TestCase):
         pipeline = preview_pipeline(package, self.options, str(package.results_dir))
         self.assertEqual(len(pipeline.cycle_points), 2)
 
+    def test_preview_uses_the_same_baseline_and_axes_as_saved_plots(self) -> None:
+        self.run_in("package", source=self.source)
+        package = AnalysisPackage.open(self.root / "package")
+        pipeline = preview_pipeline(package, self.options, str(package.results_dir))
+
+        for cycle, points in pipeline.cycle_points.items():
+            axes = pipeline.preview_cycle(cycle).axes[0]
+            plotted = [y for line in axes.lines for y in line.get_ydata()]
+            self.assertEqual(max(plotted), max(p for _, p in points))
+            self.assertEqual(axes.get_ylim()[1], pipeline.ylim_val)
+
     def test_import_rejects_paths_outside_the_package(self) -> None:
         archive = self.root / "bad.zip"
         with zipfile.ZipFile(archive, "w") as handle:
