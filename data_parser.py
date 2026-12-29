@@ -514,6 +514,7 @@ def condense_log(
     temperature_zones_to_keep = None,
     service_config_samples = None,
     return_stats: bool = False,
+    replace_temperature: bool = False,
 ) -> int | dict:
     """
     Convert a raw NDJSON log into the condensed format.
@@ -548,6 +549,9 @@ def condense_log(
     int | dict
         Number of ``data`` rows written, or a stats dict when
         ``return_stats=True``.
+    replace_temperature : bool
+        When True, drop temperature data from a previous pass before
+        attaching ``temperature_samples``.
     """
     input_path  = Path(input_path)
     output_path = Path(output_path) if output_path else condensed_path(input_path)
@@ -653,6 +657,8 @@ def condense_log(
                         # baked in by an earlier pass (e.g. TemperatureZones) survive
                         # a pass that doesn't recompute them.
                         merged = dict(pl) if rtype == "data" else {}
+                        if replace_temperature:
+                            merged.pop("TemperatureZones", None)
                         merged["TimeElapsed"]  = pl.get("TimeElapsed", "")
                         merged["CurrentCycle"] = pl.get("CurrentCycle", "")
                         merged["CurrentStep"]  = current_step
@@ -688,6 +694,8 @@ def condense_log(
                                 temperature_rows_unmatched += 1
 
                         previous_meta = obj.get("meta", "") if rtype == "data" else ""
+                        if replace_temperature:
+                            previous_meta = ""
                         if service_config_samples:
                             try:
                                 absolute_timestamp = (

@@ -110,6 +110,10 @@ class ProcessingOptions:
     ise_first_cycle:             float = 1.0
     thickness_blank_rows:        int = 0
     fps:                        float = 5.0
+    zone_names:                 dict | None = None  # used when the service logs are not at hand
+
+
+ARTIFACTS = ("plots", "exposure", "thickness", "animation", "summaries")
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -256,6 +260,7 @@ class ReactorPipeline:
 
         self.working_path:    Path | None = None
         self.working_is_temp: bool = False
+        self.working_target:  Path | None = None  # overrides where condense() writes
 
         self.cycle_points:    dict = {}
         self.cycle_start_map: dict = {}
@@ -341,7 +346,10 @@ class ReactorPipeline:
         log = log_cb or _noop_log
 
         is_input_condensed = is_condensed_file(self.raw_path)
-        if self.options.write_condensed_json:
+        if self.working_target is not None:
+            target = Path(self.working_target)
+            self.working_is_temp = False
+        elif self.options.write_condensed_json:
             target = self.raw_path if is_input_condensed else condensed_path(self.raw_path)
             self.working_is_temp = False
         else:
@@ -367,6 +375,37 @@ class ReactorPipeline:
             f"{_format_bytes(stats['output_size_bytes'])} "
             f"({stats['size_reduction_pct']:.1f}% reduction)")
 
+        self._read_working(progress_cb, log)
+        self.stage = "condensed"
+        self._phase_bake_signature = None  # working file is freshly unlabeled
+        return stats
+
+    def load_working(
+        self,
+        path: str | Path,
+        progress_cb: Callable[[float], None] | None = None,
+        log_cb=None,
+        labels_current: bool = False,
+    ) -> None:
+        """
+        Use existing condensed data as the working file without rewriting it.
+        Pass ``labels_current`` when its phase labels already match the
+        current options, so they are not baked in again.
+        """
+        self.working_path = Path(path)
+        self.working_is_temp = False
+        self._read_working(progress_cb, log_cb or _noop_log)
+        self.phased_seq, self.cyc_seq_map = self._build_phase_structure(self.options.shift)
+        self.all_phase_names = []
+        for seq_data in self.phased_seq.values():
+            for phase_name in seq_data.get("phase_names", []):
+                if phase_name not in self.all_phase_names:
+                    self.all_phase_names.append(phase_name)
+        self.phase_color_map = build_phase_color_map(self.all_phase_names)
+        self._phase_bake_signature = self._bake_signature() if labels_current else None
+        self.stage = "labeled" if labels_current else "condensed"
+
+    def _read_working(self, progress_cb, log) -> None:
         self.cycle_points, self.cycle_start_map = stream_pressure(
             self.working_path,
             wait_time=self.options.wait_time,
@@ -383,9 +422,13 @@ class ReactorPipeline:
 
         if progress_cb:
             progress_cb(100)
-        self.stage = "condensed"
-        self._phase_bake_signature = None  # working file is freshly unlabeled
-        return stats
+
+    def _bake_signature(self) -> tuple:
+        return (
+            self.options.shift,
+            tuple(sorted((str(k), v) for k, v in self.options.valve_names.items())),
+            repr(sorted(self.seq_dict.items())),
+        )
 
     # -------------------------------------------------------------------
     #  Stage 2 -- label sequences & phases
@@ -422,10 +465,7 @@ class ReactorPipeline:
             log(f"  {seq_key} bins (s): {seq_data.get('phase_bins', [])}")
             log(f"  {seq_key} phases  : {seq_data.get('phase_names', [])}")
 
-        signature = (
-            self.options.shift,
-            tuple(sorted(self.options.valve_names.items())),
-        )
+        signature = self._bake_signature()
         if self.options.write_condensed_json and self.working_path is not None:
             if signature == self._phase_bake_signature:
                 log("  Phase labels already up to date in condensed log -- skipping re-bake.")
@@ -514,6 +554,7 @@ class ReactorPipeline:
                 self.working_path, self.working_path,
                 progress_cb=_pct_adapter(progress_cb, 0, 100),
                 temperature_samples=temperature_samples,
+                replace_temperature=True,
                 temperature_zones_to_keep=self.options.selected_temperature_zones,
                 service_config_samples=service_config_samples,
                 return_stats=True,
@@ -689,13 +730,22 @@ class ReactorPipeline:
     #  Stage 6 -- generate plots & animation
     # -------------------------------------------------------------------
 
-    def generate_outputs(self, progress_cb: Callable[[float], None] | None = None, log_cb=None) -> dict:
+    def generate_outputs(
+        self,
+        progress_cb: Callable[[float], None] | None = None,
+        log_cb=None,
+        artifacts=None,
+    ) -> dict:
         """
         Batch-render cycle PNGs, the exposure CSV, the iSE thickness CSV,
         and the animation GIF. Re-derives the phase structure so this always
         reflects the current shift/valve names even if step 2 was skipped.
+
+        ``artifacts`` limits the work to a subset of ``ARTIFACTS``. The
+        animation is built from the cycle PNGs already in ``out_dir``.
         """
         log = log_cb or _noop_log
+        wanted = set(ARTIFACTS if artifacts is None else artifacts)
 
         if not self.cycle_points:
             raise RuntimeError("Run the Condense step before generating outputs.")
@@ -709,7 +759,7 @@ class ReactorPipeline:
         total = len(cycles_sorted) or 1
         log("Generating plots...")
 
-        for i, cycle in enumerate(cycles_sorted):
+        for i, cycle in enumerate(cycles_sorted if "plots" in wanted else []):
             seq_key = self.cyc_seq_map.get(cycle)
             if seq_key is None:
                 if progress_cb:
@@ -768,21 +818,68 @@ class ReactorPipeline:
                 )
                 row[f"{prefix}_temperature_setpoint_c"] = bucket.get("setpoint")
         self.exposure_rows = exposure_rows
-        csv_path = os.path.join(self.out_dir, f"{self.filename}_exposure.csv")
-        self._save(
-            lambda: save_exposure_csv(exposure_rows, self.out_dir, self.filename),
-            csv_path, "exposure CSV",
-        )
-        log(f"  Exposure CSV: {Path(csv_path).name}  ({len(exposure_rows)} rows)")
+        csv_path = None
+        if "exposure" in wanted:
+            csv_path = os.path.join(self.out_dir, f"{self.filename}_exposure.csv")
+            self._save(
+                lambda: save_exposure_csv(exposure_rows, self.out_dir, self.filename),
+                csv_path, "exposure CSV",
+            )
+            log(f"  Exposure CSV: {Path(csv_path).name}  ({len(exposure_rows)} rows)")
         if progress_cb:
             progress_cb(65)
 
         thickness_path = None
+        if "thickness" in wanted:
+            thickness_path = self._write_thickness_csv(log)
+        if progress_cb:
+            progress_cb(75)
+
+        anim_path = None
+        if "animation" in wanted:
+            log(f"Generating animation ({len(cycles_sorted)} frames @ {self.options.fps:.0f} fps)...")
+            anim_path = os.path.join(self.out_dir, f"{self.filename}_animation.gif")
+            self._save(
+                lambda: build_animation(
+                    cycles_sorted, self.cycle_points, self.cycle_start_map,
+                    self.phased_seq, self.cyc_seq_map, self.all_phase_names, self.phase_color_map,
+                    assign_phase, self.xlim_val, self.ylim_val, self.filename, self.out_dir,
+                    sequence_note_fn=lambda cyc, seq_key: self._sequence_note_fn(seq_key or "", self.phased_seq),
+                    fps=max(1, int(self.options.fps)),
+                    progress_cb=_pct_adapter(progress_cb, 75, 90),
+                ),
+                anim_path, "animation GIF",
+            )
+            log(f"Animation saved: {Path(anim_path).name}")
+        if progress_cb:
+            progress_cb(90)
+
+        if "summaries" in wanted:
+            log("Assembling cycle summaries...")
+            self.generate_cycle_summaries(
+                log_cb=log,
+                temperature_by_cycle=temperature_by_cycle,
+                zone_names=zone_names,
+                thickness_by_cycle=thickness_by_cycle,
+            )
+        if progress_cb:
+            progress_cb(100)
+
+        self.stage = "generated"
+        return {
+            "plots": len(cycles_sorted) if "plots" in wanted else 0,
+            "exposure_csv": csv_path,
+            "thickness_csv": thickness_path,
+            "animation": anim_path,
+            "cycle_summaries": len(self.cycle_summaries or []),
+        }
+
+    def _write_thickness_csv(self, log) -> str | None:
         ise_path = (self.options.ise_file_path or "").strip()
+        stale_path = Path(self.out_dir) / f"{self.filename}_thickness.csv"
         if self.options.add_ise and ise_path and Path(ise_path).is_file():
-            thickness_path = os.path.join(self.out_dir, f"{self.filename}_thickness.csv")
-            thickness_values = parse_ise_thickness(ise_path)
-            if thickness_values:
+            thickness_path = str(stale_path)
+            if parse_ise_thickness(ise_path):
                 n_thickness = self._save(
                     lambda: save_ise_thickness_csv(
                         ise_path, thickness_path, blank_rows=self.options.thickness_blank_rows,
@@ -791,67 +888,20 @@ class ReactorPipeline:
                 )
                 log(f"  Thickness CSV: {Path(thickness_path).name} "
                     f"({n_thickness} rows from {Path(ise_path).name})")
-            else:
-                log(f"  WARNING: iSE file {Path(ise_path).name} contains no usable "
-                    "thickness values; thickness CSV skipped.")
-                thickness_path = None
-                stale_path = Path(self.out_dir) / f"{self.filename}_thickness.csv"
-                if stale_path.is_file():
-                    try:
-                        stale_path.unlink()
-                        log(f"  Removed stale thickness CSV: {stale_path.name}")
-                    except OSError as exc:
-                        log(f"  WARNING: could not remove stale thickness CSV: {exc}")
+                return thickness_path
+            log(f"  WARNING: iSE file {Path(ise_path).name} contains no usable "
+                "thickness values; thickness CSV skipped.")
+        elif self.options.add_ise:
+            log("  Thickness CSV: skipped (select a valid iSE data file)")
         else:
-            if self.options.add_ise:
-                log("  Thickness CSV: skipped (select a valid iSE data file)")
-            else:
-                log("  Thickness CSV: skipped (iSE attachment not selected)")
-            stale_path = Path(self.out_dir) / f"{self.filename}_thickness.csv"
-            if stale_path.is_file():
-                try:
-                    stale_path.unlink()
-                    log(f"  Removed stale thickness CSV: {stale_path.name}")
-                except OSError as exc:
-                    log(f"  WARNING: could not remove stale thickness CSV: {exc}")
-        if progress_cb:
-            progress_cb(75)
-
-        log(f"Generating animation ({len(cycles_sorted)} frames @ {self.options.fps:.0f} fps)...")
-        anim_path = os.path.join(self.out_dir, f"{self.filename}_animation.gif")
-        self._save(
-            lambda: build_animation(
-                cycles_sorted, self.cycle_points, self.cycle_start_map,
-                self.phased_seq, self.cyc_seq_map, self.all_phase_names, self.phase_color_map,
-                assign_phase, self.xlim_val, self.ylim_val, self.filename, self.out_dir,
-                sequence_note_fn=lambda cyc, seq_key: self._sequence_note_fn(seq_key or "", self.phased_seq),
-                fps=max(1, int(self.options.fps)),
-                progress_cb=_pct_adapter(progress_cb, 75, 90),
-            ),
-            anim_path, "animation GIF",
-        )
-        log(f"Animation saved: {Path(anim_path).name}")
-        if progress_cb:
-            progress_cb(90)
-
-        log("Assembling cycle summaries...")
-        self.generate_cycle_summaries(
-            log_cb=log,
-            temperature_by_cycle=temperature_by_cycle,
-            zone_names=zone_names,
-            thickness_by_cycle=thickness_by_cycle,
-        )
-        if progress_cb:
-            progress_cb(100)
-
-        self.stage = "generated"
-        return {
-            "plots": len(cycles_sorted),
-            "exposure_csv": csv_path,
-            "thickness_csv": thickness_path,
-            "animation": anim_path,
-            "cycle_summaries": len(self.cycle_summaries or []),
-        }
+            log("  Thickness CSV: skipped (iSE attachment not selected)")
+        if stale_path.is_file():
+            try:
+                stale_path.unlink()
+                log(f"  Removed stale thickness CSV: {stale_path.name}")
+            except OSError as exc:
+                log(f"  WARNING: could not remove stale thickness CSV: {exc}")
+        return None
 
     def _load_cycle_annotations(
         self,
@@ -878,7 +928,9 @@ class ReactorPipeline:
                 )
             except Exception as exc:
                 log(f"  WARNING: could not read temperature data: {exc}")
-            if self.options.temperature_source:
+            if self.options.zone_names is not None:
+                zone_names = dict(self.options.zone_names)
+            elif self.options.temperature_source:
                 try:
                     config_samples = load_service_config_data(self.options.temperature_source)
                     if config_samples:
