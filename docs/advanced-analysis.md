@@ -46,8 +46,12 @@ The design below was implemented as proposed, with these differences:
     the thickness already mapped into the summaries, with the first cycle used at that time.
   - **Caveats.** Exposures and leak rates reflect the settings used when the outputs were generated
     (valve names, shift, wait time, leak-rate phase reduction). A warning is logged if the saved
-    valve names do not match the current ones. The thickness CSV has no timestamps, so the
-    iSE-interval check is skipped.
+    valve names do not match the current ones. A `cycle_summary` row only holds temperature and
+    thickness if they were attached when it was written; otherwise `Temperature` is null and
+    `ThicknessNm` entries are null, and those metrics stay empty unless another source above
+    supplies them. Loaded results match a fresh *Compute Metrics* only when they draw on the same
+    sources (for example the same iSE file). The thickness CSV has no timestamps, so
+    `ISE_Interval_min` and the iSE-interval check are absent when it is used.
 
 Known pipeline behaviour inherited by the analysis: `plot_utils.build_segments` appends the first point
 of the next phase to each segment. With sparse sampling this biases the `_LR` hold regression slopes
