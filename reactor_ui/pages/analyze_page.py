@@ -1320,86 +1320,12 @@ class AnalyzePage(QWidget):
 
         self._start_worker(OperationWorker(f"Preview cycle {cycle}", preview), handler)
 
-    def log(self, message: str) -> None:
-        self._log(message)
-
-    def prepare_analysis_pipeline(self) -> ReactorPipeline | None:
-        """Return the condensed pipeline with current Analyze inputs applied, or log why not."""
-        if self.is_busy() or self.state.source_path is None or not self.state.sequences:
-            self._log("ERROR: load a header and wait for processing to finish before computing metrics.")
-            return None
-        if self._settings_error:
-            self._log("ERROR: settings could not be loaded; repair the configuration before computing metrics.")
-            return None
-        output_text = self.output_input.text().strip()
-        if not output_text:
-            self._log("ERROR: choose an output directory on Analyze before computing metrics.")
-            return None
-        try:
-            snapshot = build_processing_snapshot(self._inputs(), self.state.header.get("experimentalDetails", ""))
-        except ValueError as exc:
-            self._log(f"ERROR: {exc}")
-            return None
-        pipeline = self.state.pipeline
-        if pipeline is None or pipeline.stage == "none":
-            self._log("ERROR: run Condense on the Analyze page before computing advanced metrics.")
-            return None
-        signature = (snapshot.wait_time, snapshot.write_condensed_json, snapshot.xlim, snapshot.ylim)
-        if self._condense_signature != signature:
-            self._log("ERROR: wait time, limits, or condensed-output setting changed; run Condense again.")
-            return None
-        return self._pipeline_for_snapshot(snapshot, Path(output_text).resolve())
-
-    def prepare_saved_inputs(self) -> tuple[Path, Path, object, dict] | None:
-        """Return ``(source, output_dir, options, recipe)`` for loading saved results, or log why not.
-
-        Unlike :meth:`prepare_analysis_pipeline` this does not require Condense; the
-        output directory must already hold the earlier session's outputs.
-        """
-        if self.is_busy() or self.state.source_path is None or not self.state.sequences:
-            self._log("ERROR: load a header and wait for processing to finish before loading saved results.")
-            return None
-        if self._settings_error:
-            self._log("ERROR: settings could not be loaded; repair the configuration before loading saved results.")
-            return None
-        output_text = self.output_input.text().strip()
-        if not output_text:
-            self._log("ERROR: choose the earlier output (cycle plots) directory on Analyze.")
-            return None
-        output = Path(output_text).resolve()
-        if not output.is_dir():
-            self._log(f"ERROR: output directory not found: {output}")
-            return None
-        try:
-            snapshot = build_processing_snapshot(self._inputs(), self.state.header.get("experimentalDetails", ""))
-        except ValueError as exc:
-            self._log(f"ERROR: {exc}")
-            return None
-        self.state.output_dir = output
-        return Path(self.state.source_path), output, snapshot.to_options(), copy.deepcopy(self.state.sequences)
-
-    def run_operation(
-        self,
-        label: str,
-        operation: Callable[[Callable[[float], None], Callable[[str], None]], object],
-        handler: Callable[[object], None],
-        *,
-        failure_handler: Callable[[str], None] | None = None,
-    ) -> bool:
-        """Run *operation* on the shared worker thread (one operation at a time)."""
-        if self.is_busy():
-            self._log("ERROR: another operation is already running.")
-            return False
-        self._start_worker(OperationWorker(label, operation), handler, failure_handler=failure_handler)
-        return True
-
     def generate_outputs(self) -> None:
         self._run_action("generate_outputs")
 
     def _pipeline_finished(self, result: object) -> None:
         if self._action in {"condense", "run_all"}:
             self._condense_signature = self._pending_signature
-            self.state.advanced_result = None
         if isinstance(result, dict):
             self.state.last_result = result
         self._log(f"{self._action.replace('_', ' ').title()} completed.")

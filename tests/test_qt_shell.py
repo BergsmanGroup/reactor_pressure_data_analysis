@@ -55,17 +55,16 @@ class QtShellTests(unittest.TestCase):
         self.assertEqual(self.window.minimumSize().width(), 760)
         self.assertIsInstance(self.window.navigation_rail, QFrame)
         self.assertIsInstance(self.window.page_stack, QStackedWidget)
-        self.assertEqual(self.window.page_stack.count(), 6)
+        self.assertEqual(self.window.page_stack.count(), 5)
         self.assertEqual(self.window.page_button("analyze").text(), "Analyze")
         self.assertEqual(self.window.page_button("recipe_editor").text(), "Recipe Editor")
         self.assertEqual(self.window.page_button("plots").text(), "Plots && Animation")
-        self.assertEqual(self.window.page_button("advanced").text(), "Advanced Analysis")
         self.assertEqual(self.window.page_button("settings").text(), "Settings")
         self.assertEqual(self.window.page_button("help").text(), "Help")
         self.assertTrue(self.window.page_button("analyze").isChecked())
 
     def test_navigation_switches_pages_and_marks_active_button(self):
-        for page_id in ("recipe_editor", "plots", "advanced", "settings", "help", "analyze"):
+        for page_id in ("recipe_editor", "plots", "settings", "help", "analyze"):
             with self.subTest(page=page_id):
                 button = self.window.page_button(page_id)
                 button.click()
@@ -74,7 +73,7 @@ class QtShellTests(unittest.TestCase):
                 self.assertTrue(button.isChecked())
 
     def test_keyboard_navigation_and_accessible_names(self):
-        for page_id in ("recipe_editor", "plots", "advanced", "settings", "help", "analyze"):
+        for page_id in ("recipe_editor", "plots", "settings", "help", "analyze"):
             button = self.window.page_button(page_id)
             self.assertTrue(button.accessibleName())
             button.setFocus()
@@ -139,12 +138,11 @@ class QtShellTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.window.navigation_rail.width(), 160)
         self.assertEqual(self.window.page_button("plots").text(), "Plots")
-        self.assertEqual(self.window.page_button("advanced").text(), "Advanced")
         self.assertEqual(self.window.recipe_editor.metadata_splitter.orientation(), Qt.Orientation.Vertical)
         self.assertEqual(self.window.recipe_editor.lower_splitter.orientation(), Qt.Orientation.Vertical)
         self.assertEqual(self.window.analyze_page.content_splitter.orientation(), Qt.Orientation.Vertical)
         self.assertEqual(self.window.settings_page.content_splitter.orientation(), Qt.Orientation.Vertical)
-        for page_id in ("analyze", "recipe_editor", "plots", "advanced", "settings", "help"):
+        for page_id in ("analyze", "recipe_editor", "plots", "settings", "help"):
             self.window.show_page(page_id)
             self.app.processEvents()
             with self.subTest(page=page_id):
@@ -245,7 +243,6 @@ class QtShellTests(unittest.TestCase):
     def test_pages_use_real_workflows(self):
         self.assertIs(self.window.page_widget("analyze"), self.window.analyze_page)
         self.assertIs(self.window.page_widget("plots"), self.window.plots_page)
-        self.assertIs(self.window.page_widget("advanced"), self.window.advanced_page)
         self.assertIs(self.window.page_widget("settings"), self.window.settings_page)
         self.assertIs(self.window.page_widget("help"), self.window.help_page)
 
